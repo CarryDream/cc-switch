@@ -51,20 +51,30 @@ const APP_ICON_NAME: Record<AppGlyphId, string> = {
   zcode: "zcode",
 };
 
+/** 图标库里有没有这个应用的品牌图标（只有图标、没有角标的也算）。 */
 export function hasAppGlyph(appType: string): appType is AppGlyphId {
   return appType in APP_ICON_NAME;
 }
 
+export type AppGlyphBadge = "terminal" | "desktop";
+
+const BADGE_ICON: Record<AppGlyphBadge, typeof Terminal> = {
+  terminal: Terminal,
+  desktop: Monitor,
+};
+
 // Claude Code 和 Claude Desktop 用同一个图标，靠右下角的小角标区分终端与桌面
-const APP_BADGE_ICON: Partial<Record<AppGlyphId, typeof Terminal>> = {
-  claude: Terminal,
-  "claude-desktop": Monitor,
+const APP_BADGE_ICON: Partial<Record<AppGlyphId, AppGlyphBadge>> = {
+  claude: "terminal",
+  "claude-desktop": "desktop",
 };
 
 interface AppGlyphProps {
   app: AppGlyphId;
   /** 图标边长：侧栏 16，页头 20 */
   size?: number;
+  /** 角标覆写（如应用页里同属 agy 的 CLI 与 Desktop 行） */
+  badge?: AppGlyphBadge;
   /** 角标底色要和所在的行一致，否则看起来像缺了一块 */
   badgeClassName?: string;
   className?: string;
@@ -74,13 +84,17 @@ interface AppGlyphProps {
 export function AppGlyph({
   app,
   size = 16,
+  badge,
   badgeClassName,
   className,
 }: AppGlyphProps) {
-  const BadgeIcon = APP_BADGE_ICON[app];
+  const resolvedBadge = badge ?? APP_BADGE_ICON[app];
+  const BadgeIcon = resolvedBadge ? BADGE_ICON[resolvedBadge] : undefined;
   return (
     <span
       aria-hidden="true"
+      data-app-glyph={app}
+      data-app-glyph-badge={resolvedBadge}
       className={cn(
         "relative inline-flex shrink-0 items-center justify-center",
         className,
