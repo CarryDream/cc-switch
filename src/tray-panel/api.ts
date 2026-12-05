@@ -53,6 +53,8 @@ export interface PanelLink {
 
 export interface PanelQuotaLine {
   text: string;
+  /** 托盘面板专用的紧凑短档名（如 `5h`、`7d`、`30d`、`Gemini`、`Claude`） */
+  shortLabel?: string | null;
   /** 剩余百分比；余额这种没有总额的为空 */
   left: number | null;
   warn: boolean;
@@ -61,7 +63,7 @@ export interface PanelQuotaLine {
   /** `text` 里要上绿色的那段数值（还有余额时的金额） */
   emphasis: string | null;
   /** 机器可读的档位（`five_hour` / `weekly`）；没有档名的为空。悬浮窗挑主行用 */
-  tier: string | null;
+  tier?: string | null;
 }
 
 export interface PanelQuota {
@@ -69,6 +71,8 @@ export interface PanelQuota {
   note: string | null;
   /** ChatGPT 订阅（Codex）可用的额度重置次数 */
   resetCredits: number | null;
+  /** 百分比是否按「已用」展示 */
+  showsUsed?: boolean;
 }
 
 export interface PanelProvider {
@@ -95,6 +99,8 @@ export interface PanelApp {
   mode: string;
   modeKind: AppMode;
   header: string | null;
+  /** 勾着的那行写什么；为空时写「使用中」 */
+  checkedText: string | null;
   attention: string | null;
   quota: PanelQuota | null;
   addId: string | null;
@@ -129,7 +135,7 @@ export interface PanelPlacement {
   gap: number;
   radius: number;
   layout: "floating" | "joined";
-  glass: "native" | "frosted";
+  glass: "native" | "wayland-blur" | "frosted";
   texts: PanelTexts;
 }
 
@@ -151,6 +157,7 @@ export interface PanelLayout {
 }
 
 export const SHOW_EVENT = "tray-panel-show";
+export const GLASS_EVENT = "tray-panel-glass";
 export const HIDE_EVENT = "tray-panel-hide";
 export const CHANGED_EVENT = "tray-panel-changed";
 

@@ -876,29 +876,79 @@ function AgyRow({
   );
 }
 
+/** 托盘面板格式化后的 Antigravity 官方分档短名 → 悬浮窗原始分档名。 */
+const AGY_SHORT_LABEL_TO_TIER: Record<string, string> = {
+  "Gemini 5h": "agy_gemini_five_hour",
+  "Gemini 7d": "agy_gemini_weekly",
+  "Claude 5h": "agy_third_party_five_hour",
+  "Claude 7d": "agy_third_party_weekly",
+  "Argon 7d": "agy_gemini_argon_weekly",
+};
+
+/** 这份托盘额度是不是 Antigravity 官方多模型分档（悬浮窗由 `AgyRow` 按 Claude / Gemini 拆行展示）。 */
+function isAgyOfficialQuota(quota: PanelQuota): boolean {
+  return (
+    quota.lines.length > 0 &&
+    quota.lines.every(
+      (line) =>
+        line.shortLabel != null && line.shortLabel in AGY_SHORT_LABEL_TO_TIER,
+    )
+  );
+}
+
+/** `agyQuota()` 尚未回包时，直接用 `tray_panel_state` 里缓存的 AGY 官方分档先画出双轨行，避免冷启动闪烁。 */
+function agyTiersFromPanelQuota(
+  quota: PanelQuota | null | undefined,
+): AgyQuotaTier[] | null {
+  if (!quota || !isAgyOfficialQuota(quota)) return null;
+  const tiers: AgyQuotaTier[] = [];
+  for (const line of quota.lines) {
+    if (line.left == null || !line.shortLabel) continue;
+    const name = AGY_SHORT_LABEL_TO_TIER[line.shortLabel];
+    if (!name) continue;
+    tiers.push({
+      name,
+      utilization: Math.max(0, Math.min(100, 100 - line.left)),
+      resetsAt: line.resetsAt,
+    });
+  }
+  return tiers.length > 0 ? tiers : null;
+}
+
 /** 汇集所有可见的额度目标：当前在用的 + 其它有额度缓存的；多应用重名时补应用标签。 */
-function collectQuotaTargets(apps: PanelApp[]): QuotaTarget[] {
+function collectQuotaTargets(
+  apps: PanelApp[],
+  hasDedicatedAgyRow: boolean,
+): QuotaTarget[] {
   const raw: Array<QuotaTarget & { appLabel: string }> = [];
   const seenKeys = new Set<string>();
 
   for (const app of apps) {
-    // 1. 在用供应商的额度
+    const isAgyApp = app.app === "agy";
+    // 1. 在用供应商的额度（AGY 官方分档交给下方 `AgyRow` 拆成 Claude / Gemini 双轨行，避免重复）
     if (app.quota && (app.quota.lines.length > 0 || app.quota.note)) {
-      const key = `${app.app}:current`;
-      seenKeys.add(key);
-      raw.push({
-        key,
-        name: app.current ?? app.name,
-        appLabel: app.name,
-        quota: app.quota,
-        attention: Boolean(app.attention),
-      });
+      const skipAgyOfficial =
+        isAgyApp &&
+        (isAgyOfficialQuota(app.quota) ||
+          (app.quota.lines.length === 0 && hasDedicatedAgyRow));
+      if (!skipAgyOfficial) {
+        const key = `${app.app}:current`;
+        seenKeys.add(key);
+        raw.push({
+          key,
+          name: app.current ?? app.name,
+          appLabel: app.name,
+          quota: app.quota,
+          attention: Boolean(app.attention),
+        });
+      }
     }
 
     // 2. 子面板里其它有额度缓存的供应商
     for (const row of app.rows) {
       if (row.kind === "provider" && row.provider?.quota && !row.checked) {
         const q = row.provider.quota;
+        if (isAgyApp && isAgyOfficialQuota(q)) continue;
         if (q.lines.length > 0 || q.note) {
           const key = `${app.app}:${row.id}`;
           if (!seenKeys.has(key)) {
@@ -954,6 +1004,7 @@ export function QuotaWidget() {
   // 文案随 `bootstrap` / `ready` 首帧下发，并由 `CHANGED_EVENT` / `VISIBILITY_EVENT` 实时同步语言切换
   const [texts, setTexts] = useState<PanelTexts | null>(null);
   const [agyTiers, setAgyTiers] = useState<AgyQuotaTier[] | null>(null);
+  const [agyNotFound, setAgyNotFound] = useState(false);
   const [agyError, setAgyError] = useState<string | null>(null);
   const [now, setNow] = useState(() => Date.now());
   const [isHovered, setIsHovered] = useState(false);
@@ -1071,14 +1122,17 @@ export function QuotaWidget() {
         if (!mountedRef.current) return;
         if (quota.success && quota.tiers.length > 0) {
           setAgyTiers(quota.tiers);
+          setAgyNotFound(false);
           setAgyError(null);
           setLastUpdatedAt(Date.now());
         } else if (quota.credentialStatus === "not_found") {
           // 未安装 / 未登录 / 在设置中隐藏了 Antigravity：静默不显示，不弹报错占位
           setAgyTiers(null);
+          setAgyNotFound(true);
           setAgyError(null);
         } else {
           // 真实查询失败：保留上次成功拿到的数据（不因网络抖动抹掉），仅记录错误提示
+          setAgyNotFound(false);
           setAgyError(quota.error ?? "Antigravity: quota unavailable");
         }
       } catch (error) {
@@ -1371,15 +1425,22 @@ export function QuotaWidget() {
     };
   }, [reportLayout]);
 
-  const quotaTargets = collectQuotaTargets(state?.apps ?? []);
-  const agyGroups = splitAgyGroups(agyTiers);
+  const agyPanelApp = state?.apps.find((app) => app.app === "agy");
+  const effectiveAgyTiers =
+    agyTiers ??
+    (agyNotFound ? null : agyTiersFromPanelQuota(agyPanelApp?.quota));
+  const agyGroups = splitAgyGroups(effectiveAgyTiers);
   const hasAgy = agyGroups.length > 0;
   const showStandaloneAgyError = !hasAgy && Boolean(agyError);
+  const quotaTargets = collectQuotaTargets(
+    state?.apps ?? [],
+    hasAgy || showStandaloneAgyError,
+  );
   const isEmpty =
     quotaTargets.length === 0 && !hasAgy && !showStandaloneAgyError;
   const hasAnyDual =
     quotaTargets.some((target) => hasDualQuota(target.quota)) ||
-    hasDualAgy(agyTiers);
+    hasDualAgy(effectiveAgyTiers);
   const effectiveView: TierView = hasAnyDual ? tierView : "dual";
 
   const totalRowCount =

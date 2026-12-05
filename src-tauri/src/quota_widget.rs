@@ -629,24 +629,48 @@ fn cached_agy_quota_if_fresh(
     usage_cache.with_subscription(&crate::app_config::AppType::Agy, Clone::clone)
 }
 
-/// Antigravity 现在登着的号的额度：托盘的额度管线不含 AGY（不在 `TRAY_APPS`），
-/// 悬浮窗自己问并写穿到 `AppState.usage_cache`（与主界面共享），非强制请求 10 秒内
-/// 直接复用缓存。若用户在可见应用设置中隐藏了 AGY，则直接返回 not_found 不发请求。
+async fn cached_agy_quota_local(
+    usage_cache: &crate::services::usage_cache::UsageCache,
+    manager: &crate::services::agy_account::AgyAccountManager,
+) -> Option<crate::services::subscription::SubscriptionQuota> {
+    if let Some(quota) =
+        usage_cache.with_subscription(&crate::app_config::AppType::Agy, Clone::clone)
+    {
+        return Some(quota);
+    }
+    let account_id = manager.current_account_id().await?;
+    if let Some(quota) = usage_cache.with_agy_account(&account_id, Clone::clone) {
+        return Some(quota);
+    }
+    manager.last_quota(&account_id).await
+}
+
+/// Antigravity 当前登录号的额度：悬浮窗要按 Claude / Gemini 拆成两行双轨展示，
+/// 仍经此命令取原始分档并写穿到 `AppState.usage_cache`（与主界面 / 托盘共享）。
+/// 非强制请求 10 秒内直接复用缓存；若用户在可见应用设置中隐藏了 AGY，直接返回 not_found；
+/// 若开启了「仅手动查询官方额度」（`official_quota_manual_only`），非强制请求不触发实查，
+/// 仅返回本地已有缓存或 not_found。
 #[tauri::command]
 pub async fn quota_widget_agy_quota(
     force: Option<bool>,
     app_state: tauri::State<'_, crate::store::AppState>,
     state: tauri::State<'_, crate::commands::AgyAccountState>,
 ) -> Result<crate::services::subscription::SubscriptionQuota, String> {
-    let visible_apps = crate::settings::get_settings()
-        .visible_apps
-        .unwrap_or_default();
+    let settings = crate::settings::get_settings();
+    let visible_apps = settings.visible_apps.unwrap_or_default();
     if !visible_apps.is_visible(&crate::app_config::AppType::Agy) {
         return Ok(crate::services::subscription::SubscriptionQuota::not_found(
             "agy",
         ));
     }
     let forced = force.unwrap_or(false);
+    if settings.official_quota_manual_only && !forced {
+        return Ok(cached_agy_quota_local(&app_state.usage_cache, &state.0)
+            .await
+            .unwrap_or_else(|| {
+                crate::services::subscription::SubscriptionQuota::not_found("agy")
+            }));
+    }
     let last = *LAST_AGY_REFRESH.lock_recover();
     if let Some(cached) =
         cached_agy_quota_if_fresh(&app_state.usage_cache, last, Instant::now(), forced)
@@ -659,6 +683,7 @@ pub async fn quota_widget_agy_quota(
         &state.0,
         None,
         crate::commands::agy_account::QUOTA_REUSE_INTERACTIVE,
+        forced,
     )
     .await;
     if let Ok(quota) = &result {

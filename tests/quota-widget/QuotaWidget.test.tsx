@@ -101,6 +101,7 @@ function fixture(): TrayPanelState {
         mode: "直连",
         modeKind: "direct",
         header: null,
+        checkedText: null,
         attention: null,
         addId: null,
         addText: "",
@@ -868,5 +869,166 @@ describe("QuotaWidget", () => {
         payload: { visible: false, texts: englishTexts },
       });
     });
+  });
+
+  it("deduplicates official Antigravity quota from tray state while keeping split Claude/Gemini rows", async () => {
+    const state = fixture();
+    state.apps.push({
+      ...state.apps[0],
+      app: "agy",
+      name: "Antigravity",
+      current: "Google Official",
+      quota: {
+        note: null,
+        resetCredits: null,
+        lines: [
+          {
+            text: "Gemini 5 小时剩余 85%",
+            shortLabel: "Gemini 5h",
+            left: 85,
+            warn: false,
+            emphasis: null,
+            resetsAt: fiveReset(),
+            tier: null,
+          },
+          {
+            text: "Gemini 每周剩余 95%",
+            shortLabel: "Gemini 7d",
+            left: 95,
+            warn: false,
+            emphasis: null,
+            resetsAt: weekReset(),
+            tier: null,
+          },
+          {
+            text: "Claude 5 小时剩余 70%",
+            shortLabel: "Claude 5h",
+            left: 70,
+            warn: false,
+            emphasis: null,
+            resetsAt: fiveReset(),
+            tier: null,
+          },
+          {
+            text: "Claude 每周剩余 60%",
+            shortLabel: "Claude 7d",
+            left: 60,
+            warn: false,
+            emphasis: null,
+            resetsAt: weekReset(),
+            tier: null,
+          },
+        ],
+      },
+    });
+    vi.mocked(quotaWidgetApi.state).mockResolvedValue(state);
+    vi.mocked(quotaWidgetApi.agyQuota).mockResolvedValue({
+      success: true,
+      tiers: [
+        {
+          name: "agy_gemini_five_hour",
+          utilization: 15,
+          resetsAt: fiveReset(),
+        },
+        {
+          name: "agy_gemini_weekly",
+          utilization: 5,
+          resetsAt: weekReset(),
+        },
+        {
+          name: "agy_third_party_five_hour",
+          utilization: 30,
+          resetsAt: fiveReset(),
+        },
+        {
+          name: "agy_third_party_weekly",
+          utilization: 40,
+          resetsAt: weekReset(),
+        },
+      ],
+    });
+
+    render(<QuotaWidget />);
+
+    expect(await screen.findByText("Antigravity (Claude)")).toBeVisible();
+    expect(screen.getByText("Antigravity (Gemini)")).toBeVisible();
+    expect(screen.queryByText("Google Official")).toBeNull();
+  });
+
+  it("falls back to cached Antigravity tray tiers before agyQuota settles and keeps third-party AGY providers", async () => {
+    const state = fixture();
+    state.apps = [
+      {
+        ...state.apps[0],
+        app: "agy",
+        name: "Antigravity",
+        current: "Google Official",
+        quota: {
+          note: null,
+          resetCredits: null,
+          lines: [
+            {
+              text: "Gemini 5 小时剩余 80%",
+              shortLabel: "Gemini 5h",
+              left: 80,
+              warn: false,
+              emphasis: null,
+              resetsAt: fiveReset(),
+              tier: null,
+            },
+            {
+              text: "Claude 5 小时剩余 50%",
+              shortLabel: "Claude 5h",
+              left: 50,
+              warn: false,
+              emphasis: null,
+              resetsAt: fiveReset(),
+              tier: null,
+            },
+          ],
+        },
+        rows: [
+          {
+            kind: "provider",
+            id: "third-party-agy",
+            text: "Custom AGY Relay",
+            enabled: true,
+            checked: false,
+            provider: {
+              name: "Custom AGY Relay",
+              hint: null,
+              icon: null,
+              iconColor: null,
+              quota: {
+                note: null,
+                resetCredits: null,
+                lines: [
+                  {
+                    text: "余额 $12.50",
+                    left: null,
+                    warn: false,
+                    emphasis: "$12.50",
+                    resetsAt: null,
+                    tier: null,
+                  },
+                ],
+              },
+            },
+          },
+        ],
+      },
+    ];
+    vi.mocked(quotaWidgetApi.state).mockResolvedValue(state);
+    vi.mocked(quotaWidgetApi.agyQuota).mockImplementation(
+      () => new Promise(() => {}),
+    );
+
+    render(<QuotaWidget />);
+
+    expect(await screen.findByText("Antigravity (Claude)")).toBeVisible();
+    expect(screen.getByText("Antigravity (Gemini)")).toBeVisible();
+    expect(screen.getByText("Custom AGY Relay")).toBeVisible();
+    expect(screen.getByText("$12.50")).toBeVisible();
+    expect(screen.queryByText("Google Official")).toBeNull();
   });
 });
