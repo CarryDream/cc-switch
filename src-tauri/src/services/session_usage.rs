@@ -203,7 +203,7 @@ pub fn sync_all_unlocked(db: &Database) -> SessionSyncResult {
                 crate::services::session_usage_droid::sync_droid_usage(db)
             }),
             (
-                "CodeBuddy",
+                "CodeBuddy CLI",
                 crate::services::session_usage_codebuddy::sync_codebuddy_usage,
             ),
             (

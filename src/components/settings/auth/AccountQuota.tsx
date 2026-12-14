@@ -18,6 +18,12 @@ import {
   QuotaBreakdownChevron,
   QuotaBreakdownRow,
 } from "@/components/quota/QuotaBreakdown";
+import { QuotaMeter } from "@/components/quota/QuotaMeter";
+import {
+  formatQuotaPaceHint,
+  quotaLinePace,
+  type QuotaPace,
+} from "@/components/quota/quotaPace";
 import {
   barPercent,
   countdownStr,
@@ -52,6 +58,7 @@ import type { WorkBuddyQuota } from "@/lib/api/auth";
 import {
   useWorkBuddyAccountQuota,
   creditExpiryLine,
+  hasPendingCreditExpiry,
   workbuddyCreditsLine,
   workbuddyExpiryLine,
 } from "@/components/providers/workbuddyQuota";
@@ -130,8 +137,13 @@ export function AccountQuotaColumn({
         )}
       >
         {state.kind === "rows" &&
-          state.rows.map(({ label, line }) =>
-            line.breakdown ? (
+          state.rows.map(({ label, line }) => {
+            const pace = quotaLinePace(line, { now, queriedAt });
+            const paceHint = formatQuotaPaceHint(t, pace);
+            const rowTitle = [lineHint(t, line, now), paceHint]
+              .filter(Boolean)
+              .join(" · ");
+            return line.breakdown ? (
               <QuotaBreakdownRow
                 key={line.key}
                 line={line}
@@ -141,21 +153,18 @@ export function AccountQuotaColumn({
                 <QuotaRowCells
                   label={label}
                   line={line}
+                  pace={pace}
                   trailing={<QuotaBreakdownChevron />}
                 />
                 {resetCell(line)}
               </QuotaBreakdownRow>
             ) : (
-              <div
-                key={line.key}
-                title={lineHint(t, line, now)}
-                className={ROW_CLASS}
-              >
-                <QuotaRowCells label={label} line={line} />
+              <div key={line.key} title={rowTitle} className={ROW_CLASS}>
+                <QuotaRowCells label={label} line={line} pace={pace} />
                 {resetCell(line)}
               </div>
-            ),
-          )}
+            );
+          })}
         {state.kind === "failed" && (
           <>
             <span className="h-[18px] text-caption font-medium text-danger-text">
@@ -271,10 +280,12 @@ const ROW_CLASS =
 function QuotaRowCells({
   label,
   line,
+  pace,
   trailing,
 }: {
   label: string;
   line: QuotaLine;
+  pace?: QuotaPace | null;
   /** 跟在说明文字后面的小图标（可点开的行用） */
   trailing?: ReactNode;
 }) {
@@ -299,22 +310,15 @@ function QuotaRowCells({
           {trailing}
         </span>
       ) : (
-        <span
-          role="meter"
-          aria-label={`${label}: ${value}`}
-          aria-valuemin={0}
-          aria-valuemax={100}
-          aria-valuenow={Math.round(width)}
-          className="relative h-1 w-[var(--auth-quota-bar)] shrink-0 overflow-hidden rounded-full bg-chart-grid"
-        >
-          <span
-            className={cn(
-              "absolute inset-y-0 start-0 rounded-full",
-              TONE_FILL[line.tone],
-            )}
-            style={{ width: `${width}%` }}
-          />
-        </span>
+        <QuotaMeter
+          percent={width}
+          fillClassName={TONE_FILL[line.tone]}
+          className="w-[var(--auth-quota-bar)] shrink-0"
+          pace={pace}
+          display={line.display ?? "left"}
+          tone={line.tone}
+          ariaLabel={`${label}: ${value}`}
+        />
       )}
       {/* 旁边已有额度条，正常时数值不上色 */}
       {/* 至少占 --auth-quota-value 宽以对齐常规文案；长译文不截断，直接撑宽该格 */}
@@ -669,6 +673,18 @@ function CurrentAgyAccountQuota({
     if (!settledError && !settledData) return;
     if (settledError && isCancelledError(result.error)) return;
 
+    // 网关在用时后端不起 agy，只读回上次的快照：照原样会「闪一下」毫无反应，这里说明原因
+    if (settledData && result.data?.gatewayInUse) {
+      toast.info(
+        t("authCenter.agy.quotaRefreshGatewayInUse", {
+          defaultValue:
+            "Antigravity 现在用的是第三方网关，官方额度要切回官方卡后才能刷新。这里显示的是上次查到的。",
+        }),
+        { duration: 5000 },
+      );
+      return;
+    }
+
     const reason = settledError
       ? extractErrorMessage(result.error) || t("subscription.queryFailed")
       : agyRefreshFailureReason(t, result.data);
@@ -785,7 +801,10 @@ export function codebuddyQuotaState(
   loading: boolean,
   locale: string,
   display: QuotaDisplay = "left",
-  { planInLabel = true }: { planInLabel?: boolean } = {},
+  {
+    planInLabel = true,
+    now = Date.now(),
+  }: { planInLabel?: boolean; now?: number } = {},
 ): AccountQuotaState {
   if (!quota) return loading ? { kind: "loading" } : null;
   if (
@@ -854,6 +873,7 @@ export function codebuddyQuotaState(
     quota.expiries,
     locale,
     "codebuddy_expiry",
+    now,
   );
   return {
     kind: "rows",
@@ -900,6 +920,13 @@ export function CodebuddyAccountQuota({
     refresh,
     manualIdle,
   } = useCodebuddyAccountQuota(accountId, lang);
+  const now = useNow(
+    Boolean(
+      quota?.success &&
+        !quota.unlimited &&
+        hasPendingCreditExpiry(quota.expiries),
+    ),
+  );
   const state: AccountQuotaState =
     !quota && isError
       ? {
@@ -908,6 +935,7 @@ export function CodebuddyAccountQuota({
         }
       : codebuddyQuotaState(t, quota, loading, i18n.language, display, {
           planInLabel: false,
+          now,
         });
   return (
     <AccountQuotaColumn
@@ -938,11 +966,12 @@ export function workbuddyQuotaState(
   locale: string,
   display: QuotaDisplay = "left",
   planInLabel = true,
+  now = Date.now(),
 ): AccountQuotaState {
   if (!quota) return loading ? { kind: "loading" } : null;
   const credits = workbuddyCreditsLine(t, quota, locale, display);
   if (credits) {
-    const expiry = workbuddyExpiryLine(t, quota, locale);
+    const expiry = workbuddyExpiryLine(t, quota, locale, now);
     return {
       kind: "rows",
       rows: [
@@ -1008,6 +1037,7 @@ export function WorkBuddyAccountQuota({
     refresh,
     manualIdle,
   } = useWorkBuddyAccountQuota(accountId);
+  const now = useNow(hasPendingCreditExpiry(quota?.snapshot?.expiries));
   const state: AccountQuotaState =
     !quota && isError
       ? {
@@ -1022,6 +1052,7 @@ export function WorkBuddyAccountQuota({
           i18n.language,
           display,
           planInLabel,
+          now,
         );
   return (
     <AccountQuotaColumn

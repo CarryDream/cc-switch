@@ -677,12 +677,13 @@ pub async fn quota_widget_agy_quota(
     {
         return Ok(cached);
     }
-    // 上游把 agy 额度查询改成「只问 agy 自己的 /usage」（一次要七八秒），并加了按账号的
-    // 复用窗口；悬浮窗有自己的 10 秒缓存，这里只要最短的复用，避免和主界面互相等锁。
+    // 上游把 agy 额度查询的交互复用窗口统一到 5 分钟并预留 2 秒边界抖动余量
+    //（`effective_interactive_reuse(None)`），与悬浮窗 5 分钟轮询周期对齐；
+    // 手动刷新（`forced = true`）会跳过该复用窗口强制实查。
     let result = crate::commands::agy_account::agy_quota(
         &state.0,
         None,
-        crate::commands::agy_account::QUOTA_REUSE_INTERACTIVE,
+        crate::commands::agy_account::effective_interactive_reuse(None),
         forced,
     )
     .await;
