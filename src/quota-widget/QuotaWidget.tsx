@@ -4,30 +4,52 @@ import {
   useLayoutEffect,
   useRef,
   useState,
+  type CSSProperties,
   type MouseEvent,
+  type WheelEvent,
 } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
   WIDGET_CHANGED_EVENT,
+  WIDGET_DOCK_HINT_EVENT,
+  WIDGET_MODE_CHANGED_EVENT,
   WIDGET_VISIBILITY_EVENT,
   quotaWidgetApi,
   type AgyQuotaTier,
+  type DockEdge,
   type PanelApp,
   type PanelQuota,
   type PanelQuotaLine,
   type PanelTexts,
   type TrayPanelState,
+  type WidgetDock,
+  type WidgetDockHint,
+  type WidgetMode,
+  type WidgetModeChanged,
   type WidgetVisibility,
 } from "./api";
 import { formatResetIn, formatResetWhen } from "./formatReset";
 import {
+  clearSavedDock,
   clearSavedPosition,
+  readSavedAlwaysOnTop,
+  readSavedCapsuleTarget,
+  readSavedDock,
   readSavedPosition,
+  saveAlwaysOnTop,
+  saveCapsuleTarget,
+  saveDock,
   savePosition,
 } from "./position";
 import { useWidgetTheme } from "./useWidgetTheme";
-import { QuotaBar, quotaTone } from "./QuotaBar";
+import {
+  QuotaBar,
+  quotaStatus,
+  quotaTone,
+  type QuotaBarVariant,
+  type QuotaTone,
+} from "./QuotaBar";
 
 /** 数据多久主动刷新一次（刷新缓存 → 取状态）。 */
 const REFRESH_INTERVAL = 60_000;
@@ -45,6 +67,15 @@ const DBLCLICK_MAX_MOVE = 4;
 const EXPAND_CLICK_DELAY_MS = 220;
 /** 点击重置位置后短时间内忽略系统回抛的 onMoved，保持 localStorage 清空状态。 */
 const RESET_SAVE_SUPPRESS_MS = 600;
+/** 贴边胶囊按下后位移达到该阈值（像素）再交给系统原生拖拽，未达阈值则视为单击展开预览。 */
+const CAPSULE_DRAG_THRESHOLD = 5;
+/** 贴边胶囊滚轮切换节流间隔（毫秒），防止触控板惯性一次连跳多项。 */
+const CAPSULE_WHEEL_THROTTLE_MS = 120;
+/** 胶囊最多同时展示的可点击圆点数（超过时以选中项为中心滑动窗口，滚轮可遍历全部）。 */
+const CAPSULE_MAX_VISIBLE_DOTS = 6;
+/** 贴边态冷启动传给后端的默认展开卡片尺寸占位（展开后由 useLayoutEffect 按实测高度修正）。 */
+const DEFAULT_CARD_WIDTH = 296;
+const DEFAULT_CARD_HEIGHT = 84;
 /** Antigravity 额度多久问一次：每次都是实打实的网络请求，不能跟主刷新一样勤。 */
 const AGY_REFRESH_INTERVAL = 300_000;
 /** 重新显示悬浮窗时，距上次 AGY 查询超过该间隔才顺带补查。 */
@@ -374,6 +405,562 @@ function LockIcon() {
         strokeWidth="1.25"
       />
     </svg>
+  );
+}
+
+function PinOffIcon() {
+  return (
+    <svg
+      className="qw-pin-icon"
+      viewBox="0 0 12 12"
+      width="10"
+      height="10"
+      fill="none"
+      aria-hidden="true"
+    >
+      <path
+        d="M7.5 2.25 9.75 4.5 7.9 6.35l.35 1.9L6 6 3.75 8.25 2.5 9.5M4.5 4.5 6.35 2.65"
+        stroke="currentColor"
+        strokeWidth="1.15"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+      <path
+        d="M2.25 2.25 9.75 9.75"
+        stroke="currentColor"
+        strokeWidth="1.2"
+        strokeLinecap="round"
+      />
+    </svg>
+  );
+}
+
+function EdgeCollapseIcon({ edge }: { edge: DockEdge }) {
+  const path =
+    edge === "left"
+      ? "M3 2.5v7M8.75 3.25 5.5 6l3.25 2.75"
+      : edge === "right"
+        ? "M9 2.5v7M3.25 3.25 6.5 6 3.25 8.75"
+        : "M2.5 3h7M3.25 8.75 6 5.5l2.75 3.25";
+  return (
+    <svg
+      className="qw-edge-icon"
+      viewBox="0 0 12 12"
+      width="10"
+      height="10"
+      fill="none"
+      aria-hidden="true"
+    >
+      <path
+        d={path}
+        stroke="currentColor"
+        strokeWidth="1.25"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+    </svg>
+  );
+}
+
+function CheckIcon() {
+  return (
+    <svg
+      className="qw-menu-check"
+      viewBox="0 0 12 12"
+      width="10"
+      height="10"
+      fill="none"
+      aria-hidden="true"
+    >
+      <path
+        d="M2.5 6.25 4.9 8.65 9.5 3.6"
+        stroke="currentColor"
+        strokeWidth="1.4"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+    </svg>
+  );
+}
+
+type CapsuleTone = QuotaTone | "balance" | "neutral";
+
+interface CapsuleItem {
+  key: string;
+  name: string;
+  /** 当前卡片视图下展示的主百分比（双轨为瓶颈值，5h/周为对应档位值；余额/纯文本为 null） */
+  pct: number | null;
+  /** 非百分比项的展示文案（如余额金额） */
+  valueText: string;
+  /** 迷你进度条实心填充值（双轨时为 5 小时余量，单轨时等于 pct） */
+  barLeft: number | null;
+  /** 双轨模式下的周额度游标位置（非双轨或无周档时为 null） */
+  weeklyLeft: number | null;
+  /** 与卡片同步的进度条变体（每周视图使用靛紫专属色阶） */
+  variant: QuotaBarVariant;
+  /** 语义健康色阶（驱动数字、圆点与外弧光条着色） */
+  tone: CapsuleTone;
+  /** 是否存在可用余量（未手动指定时优先跳过 0% 耗尽项） */
+  usable: boolean;
+  /** 悬停该圆点或选中该项时显示的明细提示 */
+  tooltip: string;
+}
+
+interface CapsuleSummary {
+  items: CapsuleItem[];
+  visibleDots: CapsuleItem[];
+  activeItem: CapsuleItem | null;
+  activeIndex: number;
+  tooltip: string;
+}
+
+function buildQuotaCapsuleItem(
+  target: QuotaTarget,
+  tierView: TierView,
+  texts: PanelTexts | null,
+): CapsuleItem {
+  const name = target.appTag
+    ? `${target.name} (${target.appTag})`
+    : target.name;
+  const quota = target.quota;
+  const fiveHourLine = quota.lines.find(
+    (line) => line.tier === "five_hour" && line.left != null,
+  );
+  const weeklyLine = quota.lines.find(
+    (line) => line.tier === "weekly" && line.left != null,
+  );
+  const fiveHourLabel = texts?.tierFiveHour ?? "5h";
+  const weeklyLabel = texts?.tierWeekly ?? "7d";
+
+  if (tierView === "dual" && fiveHourLine && weeklyLine) {
+    const fiveLeft = clampPct(fiveHourLine.left!);
+    const weekLeft = clampPct(weeklyLine.left!);
+    const bottleneck = pickBottleneck(
+      { left: fiveLeft, resetsAt: fiveHourLine.resetsAt },
+      { left: weekLeft, resetsAt: weeklyLine.resetsAt },
+    );
+    return {
+      key: target.key,
+      name,
+      pct: bottleneck.left,
+      valueText: `${bottleneck.left}%`,
+      barLeft: fiveLeft,
+      weeklyLeft: weekLeft,
+      variant: "default",
+      tone: quotaTone(bottleneck.left),
+      usable: bottleneck.left > 0,
+      tooltip: `${name} · ${fiveHourLabel} ${fiveLeft}% · ${weeklyLabel} ${weekLeft}%`,
+    };
+  }
+
+  const focused =
+    tierView === "five_hour"
+      ? (fiveHourLine ?? null)
+      : tierView === "weekly"
+        ? (weeklyLine ?? null)
+        : null;
+  const primary = focused ?? primaryLine(quota.lines);
+  const variant: QuotaBarVariant =
+    tierView === "weekly" && weeklyLine ? "weekly" : "default";
+
+  if (primary?.left != null) {
+    const pct = clampPct(primary.left);
+    const tierTag =
+      primary.tier === "five_hour"
+        ? fiveHourLabel
+        : primary.tier === "weekly"
+          ? weeklyLabel
+          : null;
+    return {
+      key: target.key,
+      name,
+      pct,
+      valueText: `${pct}%`,
+      barLeft: pct,
+      weeklyLeft: null,
+      variant,
+      tone: quotaTone(pct),
+      usable: pct > 0,
+      tooltip: tierTag ? `${name} · ${tierTag} ${pct}%` : `${name} · ${pct}%`,
+    };
+  }
+
+  const valueText = primary?.emphasis ?? primary?.text ?? "—";
+  const tone: CapsuleTone = primary?.warn
+    ? "danger"
+    : primary?.emphasis
+      ? "balance"
+      : "neutral";
+  return {
+    key: target.key,
+    name,
+    pct: null,
+    valueText,
+    barLeft: null,
+    weeklyLeft: null,
+    variant: "default",
+    tone,
+    usable: Boolean(primary?.emphasis) && !primary?.warn,
+    tooltip: `${name} · ${valueText}`,
+  };
+}
+
+function buildAgyCapsuleItem(
+  group: AgyGroup,
+  tierView: TierView,
+  texts: PanelTexts | null,
+): CapsuleItem {
+  const fiveHourTier = group.tiers.find((t) => isAgyFiveHour(t.name));
+  const weeklyTier = pickWorstWeeklyTier(group.tiers);
+  const fiveHourLabel = texts?.tierFiveHour ?? "5h";
+  const weeklyLabel = texts?.tierWeekly ?? "7d";
+
+  if (tierView === "dual" && fiveHourTier && weeklyTier) {
+    const fiveLeft = clampPct(100 - fiveHourTier.utilization);
+    const weekLeft = clampPct(100 - weeklyTier.utilization);
+    const bottleneck = pickBottleneck(
+      { left: fiveLeft, resetsAt: fiveHourTier.resetsAt, tier: fiveHourTier },
+      { left: weekLeft, resetsAt: weeklyTier.resetsAt, tier: weeklyTier },
+    );
+    return {
+      key: group.key,
+      name: group.name,
+      pct: bottleneck.left,
+      valueText: `${bottleneck.left}%`,
+      barLeft: fiveLeft,
+      weeklyLeft: weekLeft,
+      variant: "default",
+      tone: quotaTone(bottleneck.left),
+      usable: bottleneck.left > 0,
+      tooltip: `${group.name} · ${fiveHourLabel} ${fiveLeft}% · ${weeklyLabel} ${weekLeft}%`,
+    };
+  }
+
+  const focused =
+    tierView === "five_hour"
+      ? (fiveHourTier ?? null)
+      : tierView === "weekly"
+        ? (weeklyTier ?? null)
+        : null;
+  const chosen = focused ?? pickAgyPrimary(group.tiers);
+  const pct = clampPct(100 - chosen.utilization);
+  const variant: QuotaBarVariant =
+    tierView === "weekly" && weeklyTier ? "weekly" : "default";
+  const tierTag = isAgyFiveHour(chosen.name)
+    ? fiveHourLabel
+    : isAgyWeekly(chosen.name)
+      ? weeklyLabel
+      : chosen.name;
+
+  return {
+    key: group.key,
+    name: group.name,
+    pct,
+    valueText: `${pct}%`,
+    barLeft: pct,
+    weeklyLeft: null,
+    variant,
+    tone: quotaTone(pct),
+    usable: pct > 0,
+    tooltip: `${group.name} · ${tierTag} ${pct}%`,
+  };
+}
+
+function sliceVisibleDots(
+  items: CapsuleItem[],
+  activeIndex: number,
+): CapsuleItem[] {
+  if (items.length <= CAPSULE_MAX_VISIBLE_DOTS) return items;
+  const half = Math.floor(CAPSULE_MAX_VISIBLE_DOTS / 2);
+  const maxStart = items.length - CAPSULE_MAX_VISIBLE_DOTS;
+  const start = Math.max(0, Math.min(maxStart, activeIndex - half));
+  return items.slice(start, start + CAPSULE_MAX_VISIBLE_DOTS);
+}
+
+function computeCapsuleSummary(
+  quotaTargets: QuotaTarget[],
+  agyGroups: AgyGroup[],
+  tierView: TierView,
+  selectedKey: string | null,
+  texts: PanelTexts | null,
+): CapsuleSummary {
+  // 严格保持与卡片行 1:1 相同的顺序，避免刷新时圆点位置跳动
+  const items: CapsuleItem[] = [
+    ...quotaTargets.map((target) =>
+      buildQuotaCapsuleItem(target, tierView, texts),
+    ),
+    ...agyGroups.map((group) => buildAgyCapsuleItem(group, tierView, texts)),
+  ];
+
+  let activeIndex =
+    selectedKey != null
+      ? items.findIndex((item) => item.key === selectedKey)
+      : -1;
+  if (activeIndex < 0) {
+    // 默认选卡片顺序中第一个仍有余量的模型；若全部耗尽（全 0%）再回退第 1 项
+    const firstUsableIndex = items.findIndex((item) => item.usable);
+    activeIndex =
+      firstUsableIndex >= 0 ? firstUsableIndex : items.length > 0 ? 0 : -1;
+  }
+
+  const activeItem = activeIndex >= 0 ? items[activeIndex] : null;
+  const visibleDots = sliceVisibleDots(items, Math.max(0, activeIndex));
+  const header = texts?.quotaWidget ?? "Usage widget";
+  const tooltip =
+    items.length > 0
+      ? items
+          .map((item) =>
+            item.key === activeItem?.key
+              ? `▸ ${item.tooltip}`
+              : `  ${item.tooltip}`,
+          )
+          .join("\n")
+      : header;
+
+  return {
+    items,
+    visibleDots,
+    activeItem,
+    activeIndex,
+    tooltip,
+  };
+}
+
+function EdgeCapsule({
+  edge,
+  summary,
+  opacity,
+  isHovered,
+  isRefreshing,
+  locked,
+  undockReady,
+  texts,
+  onMouseEnter,
+  onMouseLeave,
+  onSelectTarget,
+  onPeek,
+  onContextMenu,
+}: {
+  edge: DockEdge;
+  summary: CapsuleSummary;
+  opacity: WidgetOpacity;
+  isHovered: boolean;
+  isRefreshing: boolean;
+  locked: boolean;
+  undockReady: boolean;
+  texts: PanelTexts | null;
+  onMouseEnter: () => void;
+  onMouseLeave: () => void;
+  onSelectTarget: (key: string) => void;
+  onPeek: () => void;
+  onContextMenu: (event: MouseEvent<HTMLDivElement>) => void;
+}) {
+  const dragCleanupRef = useRef<(() => void) | null>(null);
+  const lastWheelAtRef = useRef<number>(0);
+
+  useEffect(() => {
+    return () => {
+      dragCleanupRef.current?.();
+      dragCleanupRef.current = null;
+    };
+  }, []);
+
+  const handleMouseDown = (event: MouseEvent<HTMLDivElement>) => {
+    if (event.button !== 0) return;
+    const targetEl = event.target as HTMLElement | null;
+    if (targetEl?.closest(".qw-capsule-dot-btn")) return;
+    event.preventDefault();
+    dragCleanupRef.current?.();
+    const startX = event.clientX;
+    const startY = event.clientY;
+    let startedDrag = false;
+
+    const cleanup = () => {
+      window.removeEventListener("mousemove", handleMove);
+      window.removeEventListener("mouseup", handleUp);
+      window.removeEventListener("blur", cleanup);
+      dragCleanupRef.current = null;
+    };
+
+    const handleMove = (moveEvent: globalThis.MouseEvent) => {
+      if (startedDrag || locked) return;
+      if (
+        Math.hypot(moveEvent.clientX - startX, moveEvent.clientY - startY) >=
+        CAPSULE_DRAG_THRESHOLD
+      ) {
+        startedDrag = true;
+        cleanup();
+        const win = getCurrentWindow();
+        if (typeof win.startDragging === "function") {
+          void win.startDragging().catch(() => {});
+        }
+      }
+    };
+
+    const handleUp = () => {
+      const wasDragged = startedDrag;
+      cleanup();
+      if (!wasDragged) {
+        onPeek();
+      }
+    };
+
+    window.addEventListener("mousemove", handleMove);
+    window.addEventListener("mouseup", handleUp);
+    window.addEventListener("blur", cleanup);
+    dragCleanupRef.current = cleanup;
+  };
+
+  const handleWheel = (event: WheelEvent<HTMLDivElement>) => {
+    if (summary.items.length <= 1) return;
+    const delta =
+      Math.abs(event.deltaY) >= Math.abs(event.deltaX)
+        ? event.deltaY
+        : event.deltaX;
+    if (delta === 0) return;
+    event.preventDefault();
+    const now = performance.now();
+    if (now - lastWheelAtRef.current < CAPSULE_WHEEL_THROTTLE_MS) return;
+    lastWheelAtRef.current = now;
+    const step = delta > 0 ? 1 : -1;
+    const base = summary.activeIndex >= 0 ? summary.activeIndex : 0;
+    const nextIndex =
+      (base + step + summary.items.length) % summary.items.length;
+    onSelectTarget(summary.items[nextIndex].key);
+  };
+
+  const active = summary.activeItem;
+  const pct = active?.pct ?? null;
+  const tone: CapsuleTone = active?.tone ?? "neutral";
+  const variant: QuotaBarVariant = active?.variant ?? "default";
+  const barLeft = active?.barLeft ?? null;
+  const weeklyLeft = active?.weeklyLeft ?? null;
+  const isVertical = edge === "left" || edge === "right";
+  const fillScale =
+    barLeft != null ? (barLeft > 0 ? Math.max(barLeft, 5) / 100 : 0) : 0;
+  const meterStatus = pct != null ? quotaStatus(pct) : "normal";
+  const fillStatus = barLeft != null ? quotaStatus(barLeft) : "normal";
+  const fillTone = barLeft != null ? quotaTone(barLeft) : tone;
+  const weeklyTone = weeklyLeft != null ? quotaTone(weeklyLeft) : null;
+  const label = active
+    ? `${active.name}: ${active.valueText}`
+    : (texts?.quotaWidget ?? "Usage widget");
+
+  return (
+    <div
+      className="qw-capsule"
+      role="button"
+      tabIndex={0}
+      aria-label={label}
+      title={summary.tooltip}
+      data-edge={edge}
+      data-tone={tone}
+      data-variant={variant}
+      data-opacity={opacity}
+      data-active={isHovered}
+      data-undock-ready={undockReady ? "true" : undefined}
+      data-locked={locked ? "true" : undefined}
+      data-refreshing={isRefreshing ? "true" : undefined}
+      onMouseEnter={onMouseEnter}
+      onMouseLeave={onMouseLeave}
+      onMouseDown={handleMouseDown}
+      onWheel={handleWheel}
+      onContextMenu={onContextMenu}
+      onKeyDown={(event) => {
+        if (
+          (event.target as HTMLElement | null)?.closest(".qw-capsule-dot-btn")
+        ) {
+          return;
+        }
+        if (event.key === "Enter" || event.key === " ") {
+          event.preventDefault();
+          onPeek();
+        }
+      }}
+    >
+      <span className="qw-capsule-accent" aria-hidden="true" />
+      <span className="qw-capsule-grip" aria-hidden="true" />
+      <div className="qw-capsule-body">
+        {summary.visibleDots.length > 0 && (
+          <div
+            className="qw-capsule-dots"
+            role="group"
+            aria-label={texts?.quotaWidget ?? "Usage widget"}
+          >
+            {summary.visibleDots.map((dot) => {
+              const isSelected = dot.key === active?.key;
+              return (
+                <button
+                  key={dot.key}
+                  type="button"
+                  className="qw-capsule-dot-btn"
+                  title={dot.tooltip}
+                  aria-label={dot.tooltip}
+                  aria-pressed={isSelected}
+                  data-selected={isSelected ? "true" : undefined}
+                  onMouseDown={(e) => e.stopPropagation()}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onSelectTarget(dot.key);
+                  }}
+                >
+                  <span
+                    className="qw-capsule-dot"
+                    data-tone={dot.tone}
+                    data-variant={dot.variant}
+                    data-selected={isSelected ? "true" : undefined}
+                  />
+                </button>
+              );
+            })}
+          </div>
+        )}
+        {barLeft != null && (
+          <div
+            className="qw-capsule-meter"
+            aria-hidden="true"
+            data-status={meterStatus}
+            data-tone={tone}
+            data-variant={variant}
+          >
+            <span
+              className="qw-capsule-meter-fill"
+              data-status={fillStatus}
+              data-tone={fillTone}
+              data-variant={variant}
+              style={{
+                transform: isVertical
+                  ? `scaleY(${fillScale})`
+                  : `scaleX(${fillScale})`,
+              }}
+            />
+            {weeklyLeft != null && weeklyTone != null && (
+              <span
+                className="qw-capsule-week-marker"
+                data-tone={weeklyTone}
+                style={{ "--week-pos": `${weeklyLeft}%` } as CSSProperties}
+              />
+            )}
+          </div>
+        )}
+        <span
+          className={cx(
+            "qw-capsule-pct",
+            pct != null
+              ? pctToneClass(pct)
+              : tone === "danger"
+                ? "qw-danger"
+                : tone === "balance"
+                  ? "qw-balance"
+                  : undefined,
+          )}
+          data-tone={tone}
+          data-variant={variant}
+        >
+          {active ? active.valueText : "—"}
+        </span>
+      </div>
+    </div>
   );
 }
 
@@ -1012,6 +1599,18 @@ export function QuotaWidget() {
   const [menuOpen, setMenuOpen] = useState(false);
   const [tierView, setTierView] = useState<TierView>(readSavedTierView);
   const [locked, setLocked] = useState<boolean>(readSavedLocked);
+  const [alwaysOnTop, setAlwaysOnTop] = useState<boolean>(readSavedAlwaysOnTop);
+  const [dockState, setDockState] = useState<WidgetDock | null>(readSavedDock);
+  const [widgetMode, setWidgetMode] = useState<WidgetMode>(() =>
+    readSavedDock() ? "docked" : "floating",
+  );
+  const [dockHint, setDockHint] = useState<WidgetDockHint>({
+    previewEdge: null,
+    undockReady: false,
+  });
+  const [capsuleTargetKey, setCapsuleTargetKey] = useState<string | null>(
+    readSavedCapsuleTarget,
+  );
   const [opacity, setOpacity] = useState<WidgetOpacity>(readSavedOpacity);
   const [expandedKeys, setExpandedKeys] = useState<Set<string>>(
     () => new Set(),
@@ -1024,6 +1623,9 @@ export function QuotaWidget() {
   const downPosRef = useRef<{ x: number; y: number } | null>(null);
   const suppressClickRef = useRef(false);
   const pendingExpandTimerRef = useRef<number | undefined>(undefined);
+  const pendingMenuOnPeekRef = useRef(false);
+  const widgetModeRef = useRef<WidgetMode>(widgetMode);
+  const menuOpenRef = useRef(menuOpen);
   const lastAgyFetchRef = useRef<number>(0);
   const refreshInFlightRef = useRef<Promise<void> | null>(null);
   const agyInFlightRef = useRef<Promise<void> | null>(null);
@@ -1031,6 +1633,9 @@ export function QuotaWidget() {
   const revealFallbackTimerRef = useRef<number | undefined>(undefined);
   const suppressSaveUntilRef = useRef<number>(0);
   const mountedRef = useRef(true);
+
+  widgetModeRef.current = widgetMode;
+  menuOpenRef.current = menuOpen;
 
   const isRefreshing = refreshCount > 0;
   const dragAttr = locked ? undefined : "";
@@ -1067,13 +1672,64 @@ export function QuotaWidget() {
     setLocked((prev) => {
       const next = !prev;
       saveLocked(next);
+      void quotaWidgetApi.setLocked?.(next).catch(() => {});
       return next;
     });
+  }, []);
+
+  const toggleAlwaysOnTop = useCallback(() => {
+    setAlwaysOnTop((prev) => {
+      const next = !prev;
+      saveAlwaysOnTop(next);
+      void quotaWidgetApi.setAlwaysOnTop?.(next).catch(() => {});
+      return next;
+    });
+  }, []);
+
+  const handleDockToEdge = useCallback((edge?: DockEdge) => {
+    setMenuOpen(false);
+    suppressSaveUntilRef.current = Date.now() + RESET_SAVE_SUPPRESS_MS;
+    void quotaWidgetApi.dock?.(edge).catch(() => {});
+  }, []);
+
+  const handleUndock = useCallback(() => {
+    setMenuOpen(false);
+    suppressSaveUntilRef.current = Date.now() + RESET_SAVE_SUPPRESS_MS;
+    void quotaWidgetApi.undock?.().catch(() => {});
+  }, []);
+
+  const handleCapsulePeek = useCallback(() => {
+    suppressSaveUntilRef.current = Date.now() + RESET_SAVE_SUPPRESS_MS;
+    void quotaWidgetApi.peek?.().catch(() => {});
+  }, []);
+
+  const handleCapsuleContextMenu = useCallback(
+    (event: MouseEvent<HTMLDivElement>) => {
+      event.preventDefault();
+      if (!texts) return;
+      pendingMenuOnPeekRef.current = true;
+      suppressSaveUntilRef.current = Date.now() + RESET_SAVE_SUPPRESS_MS;
+      void quotaWidgetApi.peek?.().catch(() => {
+        pendingMenuOnPeekRef.current = false;
+      });
+    },
+    [texts],
+  );
+
+  const handleCollapsePeek = useCallback((force = true) => {
+    setMenuOpen(false);
+    suppressSaveUntilRef.current = Date.now() + RESET_SAVE_SUPPRESS_MS;
+    void quotaWidgetApi.collapsePeek?.(force).catch(() => {});
   }, []);
 
   const selectOpacity = useCallback((next: WidgetOpacity) => {
     saveOpacity(next);
     setOpacity(next);
+  }, []);
+
+  const selectCapsuleTarget = useCallback((key: string) => {
+    saveCapsuleTarget(key);
+    setCapsuleTargetKey(key);
   }, []);
 
   const toggleRowExpanded = useCallback((key: string) => {
@@ -1149,16 +1805,24 @@ export function QuotaWidget() {
     return promise;
   }, []);
 
-  // 失焦或按下 Esc 时收起 hover 态和自定义右键菜单
+  // 失焦或按下 Esc 时收起 hover 态、右键菜单，若处于贴边预览则自动折回胶囊
   useEffect(() => {
     const onBlur = () => {
       setIsHovered(false);
       setMenuOpen(false);
       clearPendingExpand();
       downPosRef.current = null;
+      if (widgetModeRef.current === "peeking") {
+        void quotaWidgetApi.collapsePeek?.(false).catch(() => {});
+      }
     };
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") setMenuOpen(false);
+      if (event.key !== "Escape") return;
+      if (menuOpenRef.current) {
+        setMenuOpen(false);
+      } else if (widgetModeRef.current === "peeking") {
+        void quotaWidgetApi.collapsePeek?.(true).catch(() => {});
+      }
     };
     window.addEventListener("blur", onBlur);
     window.addEventListener("keydown", onKeyDown);
@@ -1274,14 +1938,16 @@ export function QuotaWidget() {
     };
   }, [dark]);
 
-  // 拖动后记住位置（物理像素；异常哨兵坐标已在 savePosition 内部过滤）
+  // 拖动后记住自由悬浮位置（物理像素；贴边态坐标由 MODE_CHANGED_EVENT 独立持久化）
   useEffect(() => {
     let timer: number | undefined;
     const unlisten = getCurrentWindow().onMoved(({ payload }) => {
       if (Date.now() < suppressSaveUntilRef.current) return;
+      if (widgetModeRef.current !== "floating") return;
       window.clearTimeout(timer);
       timer = window.setTimeout(() => {
         if (Date.now() < suppressSaveUntilRef.current) return;
+        if (widgetModeRef.current !== "floating") return;
         savePosition(payload.x, payload.y);
       }, SAVE_DEBOUNCE);
     });
@@ -1291,7 +1957,7 @@ export function QuotaWidget() {
     };
   }, []);
 
-  // 订阅后端变更与可见性事件：切换供应商、主界面刷新、切换语言都能即时同步
+  // 订阅后端变更、可见性、拖拽吸附提示与贴边形态切换事件
   useEffect(() => {
     const unlistenChanged = listen<PanelTexts>(
       WIDGET_CHANGED_EVENT,
@@ -1310,6 +1976,8 @@ export function QuotaWidget() {
         if (!payload.visible) {
           setMenuOpen(false);
           setIsHovered(false);
+          setDockHint({ previewEdge: null, undockReady: false });
+          pendingMenuOnPeekRef.current = false;
           clearPendingExpand();
         } else {
           setNow(Date.now());
@@ -1319,9 +1987,47 @@ export function QuotaWidget() {
         }
       },
     );
+    const unlistenDockHint = listen<WidgetDockHint>(
+      WIDGET_DOCK_HINT_EVENT,
+      ({ payload }) => {
+        if (!mountedRef.current || !payload) return;
+        setDockHint(payload);
+      },
+    );
+    const unlistenModeChanged = listen<WidgetModeChanged>(
+      WIDGET_MODE_CHANGED_EVENT,
+      ({ payload }) => {
+        if (!mountedRef.current || !payload) return;
+        suppressSaveUntilRef.current = Date.now() + RESET_SAVE_SUPPRESS_MS;
+        setDockHint({ previewEdge: null, undockReady: false });
+        setWidgetMode(payload.mode);
+        setDockState(payload.dock ?? null);
+        if (payload.mode === "docked") {
+          setMenuOpen(false);
+          setIsHovered(false);
+          pendingMenuOnPeekRef.current = false;
+          clearPendingExpand();
+          if (payload.dock) saveDock(payload.dock);
+        } else if (payload.mode === "peeking") {
+          if (payload.dock) saveDock(payload.dock);
+          if (pendingMenuOnPeekRef.current) {
+            pendingMenuOnPeekRef.current = false;
+            setMenuOpen(true);
+          }
+        } else {
+          pendingMenuOnPeekRef.current = false;
+          clearSavedDock();
+          if (payload.position) {
+            savePosition(payload.position.x, payload.position.y);
+          }
+        }
+      },
+    );
     return () => {
       void unlistenChanged.then((fn) => fn());
       void unlistenVisibility.then((fn) => fn());
+      void unlistenDockHint.then((fn) => fn());
+      void unlistenModeChanged.then((fn) => fn());
     };
   }, [clearPendingExpand, fetchAgyQuota, readState]);
 
@@ -1366,9 +2072,9 @@ export function QuotaWidget() {
     };
   }, [isVisible, fetchAgyQuota]);
 
-  // 卡片尺寸变了窗口跟着改（使用 getBoundingClientRect 向上取整，兼容 125%/150% DPI）
+  // 卡片尺寸变了窗口跟着改（胶囊态由后端按固定尺寸控制，不回传卡片高度）
   const reportLayout = useCallback(() => {
-    if (!revealedRef.current) return;
+    if (!revealedRef.current || widgetModeRef.current === "docked") return;
     const el = rootRef.current;
     if (!el) return;
     const { width, height } = measureElement(el);
@@ -1386,19 +2092,52 @@ export function QuotaWidget() {
         window.clearTimeout(revealFallbackTimerRef.current);
         revealFallbackTimerRef.current = undefined;
       }
-      const { width, height } = measureElement(rootRef.current);
-      void quotaWidgetApi
-        .ready(readSavedPosition(), width, height)
+      const isInitialDocked = widgetModeRef.current === "docked";
+      const measured = isInitialDocked
+        ? { width: DEFAULT_CARD_WIDTH, height: DEFAULT_CARD_HEIGHT }
+        : measureElement(rootRef.current);
+      const savedDock = readSavedDock();
+      const savedAlwaysOnTop = readSavedAlwaysOnTop();
+      const savedLocked = readSavedLocked();
+      const hasCustomOptions =
+        !savedAlwaysOnTop || savedLocked || savedDock !== null;
+      const readyPromise = hasCustomOptions
+        ? quotaWidgetApi.ready(
+            readSavedPosition(),
+            measured.width,
+            measured.height,
+            {
+              alwaysOnTop: savedAlwaysOnTop,
+              locked: savedLocked,
+              dock: savedDock,
+            },
+          )
+        : quotaWidgetApi.ready(
+            readSavedPosition(),
+            measured.width,
+            measured.height,
+          );
+      void readyPromise
         .then((info) => {
           if (!mountedRef.current || !info) return;
           document.documentElement.dataset.glass = info.glass;
           document.documentElement.dataset.platform = info.platform;
           setTexts((prev) => prev ?? info.texts);
+          if (info.mode) {
+            setWidgetMode(info.mode);
+            if (info.mode === "floating") {
+              setDockState(null);
+              clearSavedDock();
+            } else if (info.dock) {
+              setDockState(info.dock);
+              saveDock(info.dock);
+            }
+          }
         })
         .catch(() => {});
       return;
     }
-    if (hasContent) reportLayout();
+    if (hasContent && widgetMode !== "docked") reportLayout();
   }, [
     hasContent,
     revealFallback,
@@ -1406,15 +2145,18 @@ export function QuotaWidget() {
     tierView,
     expandedKeys,
     locked,
+    alwaysOnTop,
+    widgetMode,
     reportLayout,
   ]);
 
   useEffect(() => {
+    if (widgetMode === "docked") return;
     const el = rootRef.current;
     if (!el) return;
     let timer: number | undefined;
     const observer = new ResizeObserver(() => {
-      if (!revealedRef.current) return;
+      if (!revealedRef.current || widgetModeRef.current === "docked") return;
       window.clearTimeout(timer);
       timer = window.setTimeout(reportLayout, REPORT_DEBOUNCE);
     });
@@ -1423,7 +2165,7 @@ export function QuotaWidget() {
       observer.disconnect();
       window.clearTimeout(timer);
     };
-  }, [reportLayout]);
+  }, [reportLayout, widgetMode]);
 
   const agyPanelApp = state?.apps.find((app) => app.app === "agy");
   const effectiveAgyTiers =
@@ -1445,13 +2187,47 @@ export function QuotaWidget() {
 
   const totalRowCount =
     quotaTargets.length + agyGroups.length + (showStandaloneAgyError ? 1 : 0);
-  const showFooter = hasAnyDual || locked;
+  const isPeeking = widgetMode === "peeking";
+  const showFooter = hasAnyDual || locked || !alwaysOnTop || isPeeking;
   const statusTooltip = texts
     ? formatUpdatedStatus(isRefreshing, lastUpdatedAt, now, texts)
     : undefined;
   const menuTopOffset = menuOpen
     ? `${(rootRef.current?.scrollTop ?? 0) + 5}px`
     : undefined;
+
+  if (widgetMode === "docked" && dockState) {
+    const summary = computeCapsuleSummary(
+      quotaTargets,
+      agyGroups,
+      effectiveView,
+      capsuleTargetKey,
+      texts,
+    );
+    return (
+      <EdgeCapsule
+        edge={dockState.edge}
+        summary={summary}
+        opacity={opacity}
+        isHovered={isHovered}
+        isRefreshing={isRefreshing}
+        locked={locked}
+        undockReady={dockHint.undockReady}
+        texts={texts}
+        onMouseEnter={() => setIsHovered(true)}
+        onMouseLeave={() => setIsHovered(false)}
+        onSelectTarget={selectCapsuleTarget}
+        onPeek={handleCapsulePeek}
+        onContextMenu={handleCapsuleContextMenu}
+      />
+    );
+  }
+
+  const alwaysOnTopLabel = texts?.alwaysOnTop ?? "Always on top";
+  const dockActionLabel = isPeeking
+    ? (texts?.undockWidget ?? "Expand widget")
+    : (texts?.dockToEdge ?? "Snap to edge");
+  const collapseToEdgeLabel = texts?.collapseToEdge ?? "Collapse to edge";
 
   return (
     <div
@@ -1461,6 +2237,9 @@ export function QuotaWidget() {
       data-active={isHovered}
       data-opacity={opacity}
       data-locked={locked ? "true" : undefined}
+      data-mode={widgetMode}
+      data-dock-edge={isPeeking && dockState ? dockState.edge : undefined}
+      data-dock-preview={dockHint.previewEdge ?? undefined}
       data-menu-pad={menuOpen && totalRowCount <= 2 ? "true" : undefined}
       onMouseEnter={() => setIsHovered(true)}
       onMouseLeave={() => setIsHovered(false)}
@@ -1549,6 +2328,28 @@ export function QuotaWidget() {
                     <LockIcon />
                   </button>
                 )}
+                {!alwaysOnTop && (
+                  <button
+                    type="button"
+                    className="qw-lock-btn qw-pin-btn"
+                    title={alwaysOnTopLabel}
+                    aria-label={alwaysOnTopLabel}
+                    onClick={toggleAlwaysOnTop}
+                  >
+                    <PinOffIcon />
+                  </button>
+                )}
+                {isPeeking && dockState && (
+                  <button
+                    type="button"
+                    className="qw-lock-btn qw-collapse-btn"
+                    title={collapseToEdgeLabel}
+                    aria-label={collapseToEdgeLabel}
+                    onClick={() => handleCollapsePeek(true)}
+                  >
+                    <EdgeCollapseIcon edge={dockState.edge} />
+                  </button>
+                )}
               </div>
               {hasAnyDual && (
                 <div className="qw-tier-switch" role="group">
@@ -1630,6 +2431,33 @@ export function QuotaWidget() {
               </div>
               <button
                 type="button"
+                role="menuitemcheckbox"
+                aria-checked={alwaysOnTop}
+                className="qw-menu-item qw-menu-check-item"
+                onClick={() => {
+                  toggleAlwaysOnTop();
+                  setMenuOpen(false);
+                }}
+              >
+                <span>{alwaysOnTopLabel}</span>
+                {alwaysOnTop && <CheckIcon />}
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                className="qw-menu-item"
+                onClick={() => {
+                  if (isPeeking) {
+                    handleUndock();
+                  } else {
+                    handleDockToEdge();
+                  }
+                }}
+              >
+                {dockActionLabel}
+              </button>
+              <button
+                type="button"
                 role="menuitem"
                 className="qw-menu-item"
                 onClick={() => {
@@ -1646,6 +2474,9 @@ export function QuotaWidget() {
                 onClick={() => {
                   setMenuOpen(false);
                   clearSavedPosition();
+                  clearSavedDock();
+                  setWidgetMode("floating");
+                  setDockState(null);
                   suppressSaveUntilRef.current =
                     Date.now() + RESET_SAVE_SUPPRESS_MS;
                   const { width, height } = measureElement(rootRef.current);

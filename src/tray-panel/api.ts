@@ -24,10 +24,14 @@ export interface PanelTexts {
   tierDual: string;
   tierFiveHour: string;
   tierWeekly: string;
-  /** 悬浮窗位置与透明度设置 */
+  /** 悬浮窗位置、置顶、贴边与透明度设置 */
   lockPosition: string;
   unlockPosition: string;
   resetPosition: string;
+  alwaysOnTop?: string;
+  dockToEdge?: string;
+  undockWidget?: string;
+  collapseToEdge?: string;
   opacityLight: string;
   opacityBalanced: string;
   opacitySolid: string;

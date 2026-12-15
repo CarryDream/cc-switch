@@ -9,14 +9,25 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { QuotaWidget } from "@/quota-widget/QuotaWidget";
 import {
   WIDGET_CHANGED_EVENT,
+  WIDGET_DOCK_HINT_EVENT,
+  WIDGET_MODE_CHANGED_EVENT,
   WIDGET_VISIBILITY_EVENT,
   quotaWidgetApi,
   type PanelTexts,
   type TrayPanelState,
 } from "@/quota-widget/api";
-import { readSavedPosition, savePosition } from "@/quota-widget/position";
+import {
+  readSavedAlwaysOnTop,
+  readSavedCapsuleTarget,
+  readSavedDock,
+  readSavedPosition,
+  saveAlwaysOnTop,
+  saveDock,
+  savePosition,
+} from "@/quota-widget/position";
 
 const eventHandlers = new Map<string, (event: { payload: unknown }) => void>();
+const startDraggingMock = vi.fn(() => Promise.resolve());
 
 vi.mock("@tauri-apps/api/event", () => ({
   listen: vi.fn((event: string, cb: (event: { payload: unknown }) => void) => {
@@ -36,6 +47,12 @@ vi.mock("@/quota-widget/api", async (importOriginal) => ({
     ready: vi.fn(),
     appearance: vi.fn(),
     layout: vi.fn(),
+    setAlwaysOnTop: vi.fn(),
+    setLocked: vi.fn(),
+    dock: vi.fn(),
+    undock: vi.fn(),
+    peek: vi.fn(),
+    collapsePeek: vi.fn(),
     resetPosition: vi.fn(),
     hide: vi.fn(),
     showMain: vi.fn(),
@@ -46,7 +63,10 @@ vi.mock("@/quota-widget/useWidgetTheme", () => ({
   useWidgetTheme: () => false,
 }));
 vi.mock("@tauri-apps/api/window", () => ({
-  getCurrentWindow: () => ({ onMoved: () => Promise.resolve(() => {}) }),
+  getCurrentWindow: () => ({
+    onMoved: () => Promise.resolve(() => {}),
+    startDragging: startDraggingMock,
+  }),
 }));
 
 const texts: PanelTexts = {
@@ -70,6 +90,10 @@ const texts: PanelTexts = {
   lockPosition: "锁定位置",
   unlockPosition: "解锁位置",
   resetPosition: "重置位置",
+  alwaysOnTop: "置顶显示",
+  dockToEdge: "贴边收起",
+  undockWidget: "展开悬浮窗",
+  collapseToEdge: "收起至边缘",
   opacityLight: "轻透",
   opacityBalanced: "均衡",
   opacitySolid: "实底",
@@ -154,6 +178,12 @@ beforeEach(() => {
     platform: "windows",
   });
   vi.mocked(quotaWidgetApi.layout).mockResolvedValue(undefined);
+  vi.mocked(quotaWidgetApi.setAlwaysOnTop).mockResolvedValue(undefined);
+  vi.mocked(quotaWidgetApi.setLocked).mockResolvedValue(undefined);
+  vi.mocked(quotaWidgetApi.dock).mockResolvedValue(undefined);
+  vi.mocked(quotaWidgetApi.undock).mockResolvedValue(undefined);
+  vi.mocked(quotaWidgetApi.peek).mockResolvedValue(undefined);
+  vi.mocked(quotaWidgetApi.collapsePeek).mockResolvedValue(undefined);
   vi.mocked(quotaWidgetApi.resetPosition).mockResolvedValue(undefined);
   vi.mocked(quotaWidgetApi.showMain).mockResolvedValue(undefined);
   vi.mocked(quotaWidgetApi.hide).mockResolvedValue(undefined);
@@ -1030,5 +1060,324 @@ describe("QuotaWidget", () => {
     expect(screen.getByText("Custom AGY Relay")).toBeVisible();
     expect(screen.getByText("$12.50")).toBeVisible();
     expect(screen.queryByText("Google Official")).toBeNull();
+  });
+
+  it("toggles always-on-top from context menu and footer unpinned button", async () => {
+    const { container } = render(<QuotaWidget />);
+    await screen.findByText("智谱");
+
+    // 默认置顶，底部不显示未置顶图钉按钮
+    expect(readSavedAlwaysOnTop()).toBe(true);
+    expect(container.querySelector(".qw-pin-btn")).toBeNull();
+
+    // 右键菜单取消置顶
+    fireEvent.contextMenu(container.querySelector(".qw-card")!);
+    const pinItem = screen.getByRole("menuitemcheckbox", { name: "置顶显示" });
+    expect(pinItem).toHaveAttribute("aria-checked", "true");
+    fireEvent.click(pinItem);
+
+    expect(readSavedAlwaysOnTop()).toBe(false);
+    expect(quotaWidgetApi.setAlwaysOnTop).toHaveBeenCalledWith(false);
+    const footerPin = screen.getByRole("button", { name: "置顶显示" });
+    expect(footerPin).toBeVisible();
+
+    // 点击底部图钉按钮一键恢复置顶
+    fireEvent.click(footerPin);
+    expect(readSavedAlwaysOnTop()).toBe(true);
+    expect(quotaWidgetApi.setAlwaysOnTop).toHaveBeenCalledWith(true);
+    expect(container.querySelector(".qw-pin-btn")).toBeNull();
+  });
+
+  it("restores saved always-on-top and edge-docked capsule on startup", async () => {
+    saveAlwaysOnTop(false);
+    saveDock({ edge: "right", x: 1882, y: 220 });
+    vi.mocked(quotaWidgetApi.ready).mockResolvedValue({
+      glass: "acrylic",
+      platform: "windows",
+      texts,
+      alwaysOnTop: false,
+      mode: "docked",
+      dock: { edge: "right", x: 1882, y: 220 },
+    });
+
+    const { container } = render(<QuotaWidget />);
+    await waitFor(() => {
+      expect(quotaWidgetApi.ready).toHaveBeenCalledWith(null, 296, 84, {
+        alwaysOnTop: false,
+        locked: false,
+        dock: { edge: "right", x: 1882, y: 220 },
+      });
+    });
+
+    const capsule = container.querySelector(".qw-capsule");
+    expect(capsule).not.toBeNull();
+    expect(capsule).toHaveAttribute("data-edge", "right");
+    expect(capsule).toHaveAttribute("data-tone", "danger");
+    expect(screen.getByText("0%")).toBeVisible();
+  });
+
+  it("supports edge snap preview, docking into capsule, click-to-peek, drag-out startDragging, and blur collapse", async () => {
+    const { container } = render(<QuotaWidget />);
+    await screen.findByText("智谱");
+
+    // 拖动接近右侧外边缘：卡片展示磁吸预览光带属性
+    const hintCb = eventHandlers.get(WIDGET_DOCK_HINT_EVENT);
+    expect(hintCb).toBeDefined();
+    act(() => {
+      hintCb!({ payload: { previewEdge: "right", undockReady: false } });
+    });
+    expect(container.querySelector(".qw-card")).toHaveAttribute(
+      "data-dock-preview",
+      "right",
+    );
+
+    // 松手吸附进入胶囊态
+    const modeCb = eventHandlers.get(WIDGET_MODE_CHANGED_EVENT);
+    expect(modeCb).toBeDefined();
+    act(() => {
+      modeCb!({
+        payload: {
+          mode: "docked",
+          dock: { edge: "right", x: 1882, y: 240 },
+          position: null,
+        },
+      });
+    });
+    expect(readSavedDock()).toEqual({ edge: "right", x: 1882, y: 240 });
+    const capsule = container.querySelector(".qw-capsule")!;
+    expect(capsule).not.toBeNull();
+
+    // 拖动胶囊超过 5px：移交原生 startDragging，不触发单击窥视
+    fireEvent.mouseDown(capsule, { button: 0, clientX: 20, clientY: 30 });
+    fireEvent.mouseMove(window, { clientX: 30, clientY: 30 });
+    fireEvent.mouseUp(window);
+    expect(startDraggingMock).toHaveBeenCalledTimes(1);
+    expect(quotaWidgetApi.peek).not.toHaveBeenCalled();
+
+    // 拖离边缘达到阈值：胶囊切换脱离就绪状态
+    act(() => {
+      hintCb!({ payload: { previewEdge: null, undockReady: true } });
+    });
+    expect(capsule).toHaveAttribute("data-undock-ready", "true");
+
+    // 单击胶囊（<5px 位移）：触发原地窥视预览
+    fireEvent.mouseDown(capsule, { button: 0, clientX: 20, clientY: 30 });
+    fireEvent.mouseUp(window);
+    expect(quotaWidgetApi.peek).toHaveBeenCalledTimes(1);
+
+    // 后端切回 peeking 态后渲染完整卡片与边缘收起按钮
+    act(() => {
+      modeCb!({
+        payload: {
+          mode: "peeking",
+          dock: { edge: "right", x: 1882, y: 240 },
+          position: null,
+        },
+      });
+    });
+    const card = container.querySelector(".qw-card")!;
+    expect(card).toHaveAttribute("data-mode", "peeking");
+    expect(card).toHaveAttribute("data-dock-edge", "right");
+
+    // 失焦自动请求折回胶囊
+    fireEvent(window, new Event("blur"));
+    expect(quotaWidgetApi.collapsePeek).toHaveBeenCalledWith(false);
+
+    // 点击底部收起按钮强制折回胶囊
+    fireEvent.click(screen.getByRole("button", { name: "收起至边缘" }));
+    expect(quotaWidgetApi.collapsePeek).toHaveBeenCalledWith(true);
+
+    // 右键菜单里点击「展开悬浮窗」调用 undock
+    fireEvent.contextMenu(card);
+    fireEvent.click(screen.getByRole("menuitem", { name: "展开悬浮窗" }));
+    expect(quotaWidgetApi.undock).toHaveBeenCalledTimes(1);
+
+    // 后端恢复自由悬浮后清空贴边持久化并记录最新位置
+    act(() => {
+      modeCb!({
+        payload: {
+          mode: "floating",
+          dock: null,
+          position: { x: 1500, y: 200 },
+        },
+      });
+    });
+    expect(readSavedDock()).toBeNull();
+    expect(readSavedPosition()).toEqual({ x: 1500, y: 200 });
+  });
+
+  it("opens context menu after right-clicking the docked capsule and supports menu snap-to-edge", async () => {
+    const { container } = render(<QuotaWidget />);
+    await screen.findByText("智谱");
+
+    // 自由悬浮态右键菜单点击「贴边收起」
+    fireEvent.contextMenu(container.querySelector(".qw-card")!);
+    fireEvent.click(screen.getByRole("menuitem", { name: "贴边收起" }));
+    expect(quotaWidgetApi.dock).toHaveBeenCalledWith(undefined);
+
+    const modeCb = eventHandlers.get(WIDGET_MODE_CHANGED_EVENT)!;
+    act(() => {
+      modeCb({
+        payload: {
+          mode: "docked",
+          dock: { edge: "top", x: 904, y: 0 },
+          position: null,
+        },
+      });
+    });
+    expect(container.querySelector(".qw-capsule")).toHaveAttribute(
+      "data-edge",
+      "top",
+    );
+
+    // 右键胶囊触发 peek，切到 peeking 后自动弹出菜单
+    fireEvent.contextMenu(container.querySelector(".qw-capsule")!);
+    expect(quotaWidgetApi.peek).toHaveBeenCalledTimes(1);
+    act(() => {
+      modeCb({
+        payload: {
+          mode: "peeking",
+          dock: { edge: "top", x: 904, y: 0 },
+          position: null,
+        },
+      });
+    });
+    expect(screen.getByRole("menu")).toBeVisible();
+  });
+
+  it("skips exhausted 0% items by default, switches target via dot click and wheel, and mirrors dual/5h/weekly card views", async () => {
+    const multi = fixture();
+    multi.apps.push({
+      ...multi.apps[0],
+      app: "codex",
+      name: "Codex",
+      current: "Codex Pro",
+      quota: {
+        note: null,
+        resetCredits: null,
+        lines: [
+          {
+            tier: "five_hour",
+            text: "5小时剩余90%",
+            left: 90,
+            warn: false,
+            emphasis: null,
+            resetsAt: fiveReset(),
+          },
+          {
+            tier: "weekly",
+            text: "每周剩余72%",
+            left: 72,
+            warn: false,
+            emphasis: null,
+            resetsAt: weekReset(),
+          },
+        ],
+      },
+    });
+    vi.mocked(quotaWidgetApi.state).mockResolvedValue(multi);
+
+    const { container } = render(<QuotaWidget />);
+    await screen.findByText("Codex Pro");
+
+    const modeCb = eventHandlers.get(WIDGET_MODE_CHANGED_EVENT)!;
+    // 默认双轨视图下吸附到右侧：第 1 项智谱双轨瓶颈 0%，默认跳过 0% 展示第 2 项 Codex Pro（72%）
+    act(() => {
+      modeCb({
+        payload: {
+          mode: "docked",
+          dock: { edge: "right", x: 1892, y: 220 },
+          position: null,
+        },
+      });
+    });
+
+    const capsule = container.querySelector(".qw-capsule")!;
+    expect(capsule).toHaveAttribute("data-edge", "right");
+    expect(capsule).toHaveAttribute("data-tone", "mid");
+    expect(capsule).toHaveAttribute("data-variant", "default");
+    expect(screen.getByText("72%")).toBeVisible();
+
+    // 竖向双轨进度条：实心条按 5h (90%) scaleY 填充，并带 72% 周游标
+    const fill = container.querySelector(".qw-capsule-meter-fill")!;
+    expect(fill).toHaveStyle({ transform: "scaleY(0.9)" });
+    const weekMarker = container.querySelector(".qw-capsule-week-marker")!;
+    expect(weekMarker).not.toBeNull();
+    expect(weekMarker).toHaveStyle({ "--week-pos": "72%" });
+
+    // 圆点严格按卡片顺序排列：[0]=智谱, [1]=Codex Pro（选中态）
+    const dots = container.querySelectorAll<HTMLButtonElement>(
+      ".qw-capsule-dot-btn",
+    );
+    expect(dots).toHaveLength(2);
+    expect(dots[0]).toHaveAttribute("aria-pressed", "false");
+    expect(dots[1]).toHaveAttribute("aria-pressed", "true");
+
+    // 点击第 1 颗小点：切换为追踪智谱（0%），持久化选择且不误触 peek 或 startDragging
+    fireEvent.mouseDown(dots[0], { button: 0, clientX: 10, clientY: 10 });
+    fireEvent.click(dots[0]);
+    expect(quotaWidgetApi.peek).not.toHaveBeenCalled();
+    expect(startDraggingMock).not.toHaveBeenCalled();
+    expect(readSavedCapsuleTarget()).toBe("claude:current");
+    expect(screen.getByText("0%")).toBeVisible();
+    expect(capsule).toHaveAttribute("data-tone", "danger");
+
+    // 滚动鼠标滚轮：切换到下一项 Codex Pro（72%）
+    const perfSpy = vi.spyOn(performance, "now").mockReturnValue(1000);
+    fireEvent.wheel(capsule, { deltaY: 100 });
+    expect(readSavedCapsuleTarget()).toBe("codex:current");
+    expect(screen.getByText("72%")).toBeVisible();
+    perfSpy.mockRestore();
+
+    // 切到预览态把卡片视图改为「每周」，折回胶囊后应呈现每周靛紫变体且无双轨游标
+    act(() => {
+      modeCb({
+        payload: {
+          mode: "peeking",
+          dock: { edge: "right", x: 1892, y: 220 },
+          position: null,
+        },
+      });
+    });
+    fireEvent.click(screen.getByRole("button", { name: "每周" }));
+    act(() => {
+      modeCb({
+        payload: {
+          mode: "docked",
+          dock: { edge: "right", x: 1892, y: 220 },
+          position: null,
+        },
+      });
+    });
+    const weeklyCapsule = container.querySelector(".qw-capsule")!;
+    expect(weeklyCapsule).toHaveAttribute("data-variant", "weekly");
+    expect(screen.getByText("72%")).toBeVisible();
+    expect(container.querySelector(".qw-capsule-week-marker")).toBeNull();
+
+    // 再切到「5 小时」视图：展示 Codex Pro 的 5 小时余量 90%（非每周靛紫，无双轨游标）
+    act(() => {
+      modeCb({
+        payload: {
+          mode: "peeking",
+          dock: { edge: "right", x: 1892, y: 220 },
+          position: null,
+        },
+      });
+    });
+    fireEvent.click(screen.getByRole("button", { name: "5 小时" }));
+    act(() => {
+      modeCb({
+        payload: {
+          mode: "docked",
+          dock: { edge: "right", x: 1892, y: 220 },
+          position: null,
+        },
+      });
+    });
+    const fiveHourCapsule = container.querySelector(".qw-capsule")!;
+    expect(fiveHourCapsule).toHaveAttribute("data-variant", "default");
+    expect(fiveHourCapsule).toHaveAttribute("data-tone", "high");
+    expect(screen.getByText("90%")).toBeVisible();
+    expect(container.querySelector(".qw-capsule-week-marker")).toBeNull();
   });
 });

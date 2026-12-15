@@ -26,6 +26,10 @@ pub const WIDGET_TOGGLE_ID: &str = "widget:toggle";
 const CHANGED_EVENT: &str = "quota-widget-changed";
 /// 悬浮窗可见性变化时推送给前端（隐藏时暂停轮询，重新显示时立即恢复并同步最新文案）。
 const VISIBILITY_EVENT: &str = "quota-widget-visibility";
+/// 拖动过程中贴近外边缘（吸附预览）或胶囊拖离边缘（脱离就绪）时推送给前端。
+const DOCK_HINT_EVENT: &str = "quota-widget-dock-hint";
+/// 悬浮窗形态在自由悬浮 / 贴边胶囊 / 贴边预览之间切换后同步给前端。
+const MODE_CHANGED_EVENT: &str = "quota-widget-mode-changed";
 
 const MIN_WIDTH: f64 = 220.0;
 const MAX_WIDTH: f64 = 480.0;
@@ -35,6 +39,30 @@ const DEFAULT_WIDTH: f64 = 296.0;
 const DEFAULT_HEIGHT: f64 = 84.0;
 const DEFAULT_MARGIN: f64 = 16.0;
 
+/// 贴边微胶囊尺寸（逻辑像素）：左右 `28×132` 竖排半椭圆胶囊与顶部 `132×28` 横向灵动岛胶囊互为 90° 镜像。
+const PILL_SIDE_WIDTH: f64 = 28.0;
+const PILL_SIDE_HEIGHT: f64 = 132.0;
+const PILL_TOP_WIDTH: f64 = 132.0;
+const PILL_TOP_HEIGHT: f64 = 28.0;
+/// 贴边预览卡片离屏幕边缘的呼吸间距（逻辑像素）。
+const PEEK_EDGE_GAP: f64 = 6.0;
+/// 拖动触发吸附的边缘距离阈值（逻辑像素；远小于默认边距 16px，避免角落正常摆放误吸）。
+const DOCK_TRIGGER_PX: f64 = 4.0;
+/// 胶囊拖离屏幕边缘超过该距离后松手即还原为自由悬浮窗（逻辑像素）。
+const UNDOCK_THRESHOLD_PX: f64 = 36.0;
+/// 贴边预览态拖离边缘超过该距离后直接脱离贴边恢复自由悬浮（逻辑像素）。
+const PEEK_DETACH_THRESHOLD_PX: f64 = 20.0;
+/// 多屏接缝判定容差（物理像素）：两屏在此范围内紧贴视为内接缝，不触发吸附。
+const MONITOR_SEAM_TOLERANCE: i32 = 16;
+/// 展开贴边预览后的短暂失焦宽限，避免窗口改尺寸/切玻璃瞬间的焦点抖动把预览直接收掉。
+const PEEK_BLUR_GRACE: Duration = Duration::from_millis(220);
+/// 非 Windows 平台缺少 `WM_EXITSIZEMOVE` 时，拖动停顿超过该时长即判定松手。
+#[cfg(not(target_os = "windows"))]
+const DRAG_SETTLE_DELAY: Duration = Duration::from_millis(220);
+/// 非 Windows 平台程序主动 `set_position` 后的短暂窗口内忽略回抛的 `Moved` 事件。
+#[cfg(not(target_os = "windows"))]
+const PROGRAMMATIC_MOVE_GUARD: Duration = Duration::from_millis(120);
+
 /// 合并高频状态变更通知（批量刷新多个供应商额度时只触发一两次重取）。
 const CHANGED_THROTTLE: Duration = Duration::from_millis(250);
 /// 前端初始化失败或卡住时的兜底亮相超时，避免 `PENDING_REVEAL` 永久锁死窗口。
@@ -42,12 +70,129 @@ const REVEAL_FALLBACK: Duration = Duration::from_millis(1500);
 /// Antigravity 额度刷新防抖间隔（与托盘其它应用 10 秒防抖保持一致）。
 const AGY_REFRESH_DEBOUNCE: Duration = Duration::from_secs(10);
 
+/// 吸附边缘：仅支持显示器外边缘的左 / 右 / 上，避开底部任务栏。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DockEdge {
+    Left,
+    Right,
+    Top,
+}
+
+/// 窗口展示形态：自由悬浮卡片 / 贴边微胶囊 / 贴边原地预览卡片。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WidgetMode {
+    Floating,
+    Docked,
+    Peeking,
+}
+
+/// 贴边胶囊的方位与停靠物理坐标（既记住边缘方向，也自然定位多屏中的具体显示器）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WidgetDock {
+    pub edge: DockEdge,
+    pub x: i32,
+    pub y: i32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct WidgetDockHint {
+    preview_edge: Option<DockEdge>,
+    undock_ready: bool,
+}
+
+impl WidgetDockHint {
+    const fn none() -> Self {
+        Self {
+            preview_edge: None,
+            undock_ready: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct WidgetModeChanged {
+    mode: WidgetMode,
+    dock: Option<WidgetDock>,
+    position: Option<WidgetPosition>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SurfaceMode {
+    Card,
+    Capsule(DockEdge),
+}
+
+#[derive(Debug, Clone, Copy)]
+struct WidgetRuntimeState {
+    mode: WidgetMode,
+    dock: Option<WidgetDock>,
+    last_card_size: (f64, f64),
+    peek_started_at: Option<Instant>,
+}
+
+impl WidgetRuntimeState {
+    const fn initial() -> Self {
+        Self {
+            mode: WidgetMode::Floating,
+            dock: None,
+            last_card_size: (DEFAULT_WIDTH, DEFAULT_HEIGHT),
+            peek_started_at: None,
+        }
+    }
+
+    fn surface_mode(&self) -> SurfaceMode {
+        match (self.mode, self.dock) {
+            (WidgetMode::Docked, Some(dock)) => SurfaceMode::Capsule(dock.edge),
+            _ => SurfaceMode::Card,
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct DragSession {
+    active: bool,
+    moved: bool,
+    start_pos: Option<(i32, i32)>,
+    monitors: Vec<MonitorWorkArea>,
+    primary: Option<MonitorWorkArea>,
+    last_hint: Option<WidgetDockHint>,
+}
+
 /// 窗口建好后还没显示：等前端回报位置和尺寸（`quota_widget_ready`）再亮相。
 static PENDING_REVEAL: AtomicBool = AtomicBool::new(false);
 /// 每次创建或隐藏递增，防止过期的兜底定时器在隐藏后错误拉起窗口。
 static REVEAL_SEQ: AtomicU64 = AtomicU64::new(0);
-/// 上次套给窗口的 `(逻辑宽, 逻辑高, 缩放百分比)`，跨 DPI 移动时也会重新套尺寸。
-static APPLIED_FRAME: Mutex<Option<(f64, f64, u32)>> = Mutex::new(None);
+/// 当前是否置顶（默认 true，可通过右键菜单或底部图钉按钮切换）。
+static ALWAYS_ON_TOP: AtomicBool = AtomicBool::new(true);
+/// 当前位置是否锁定（锁定状态下忽略所有贴边/脱离判定）。
+static POSITION_LOCKED: AtomicBool = AtomicBool::new(false);
+/// 非 Windows 平台拖动停顿判定递增序号。
+#[cfg(not(target_os = "windows"))]
+static DRAG_SETTLE_SEQ: AtomicU64 = AtomicU64::new(0);
+/// 上次套给窗口的 `(逻辑宽, 逻辑高, 缩放百分比, 材质形态)`，跨 DPI 或切形态时重新套尺寸。
+static APPLIED_FRAME: Mutex<Option<(f64, f64, u32, SurfaceMode)>> = Mutex::new(None);
+/// 窗口当前的悬浮 / 贴边 / 预览运行时状态。
+static RUNTIME_STATE: Mutex<WidgetRuntimeState> = Mutex::new(WidgetRuntimeState::initial());
+/// 拖动期间的显示器快照与提示去重状态。
+static DRAG_SESSION: Mutex<DragSession> = Mutex::new(DragSession {
+    active: false,
+    moved: false,
+    start_pos: None,
+    monitors: Vec::new(),
+    primary: None,
+    last_hint: None,
+});
+/// 非 Windows 平台程序主动定位窗口后的保护截止时间（避免把代码调用 `set_position` 误判为用户拖动）。
+#[cfg(not(target_os = "windows"))]
+static PROGRAMMATIC_MOVE_UNTIL: Mutex<Option<Instant>> = Mutex::new(None);
+/// Windows 子类回调访问 `AppHandle` 的全局引用。
+#[cfg(target_os = "windows")]
+static SUBCLASS_APP: Mutex<Option<AppHandle>> = Mutex::new(None);
 /// 上次推送变更事件的时间与是否已排期补发。
 static CHANGED_STATE: Mutex<(Option<Instant>, bool)> = Mutex::new((None, false));
 /// 上次向 Antigravity 实查额度的时间（非强制请求在 10 秒内直接复用 `UsageCache`）。
@@ -74,6 +219,42 @@ fn emit_visibility(window: &WebviewWindow, visible: bool) {
     let _ = window.emit_to(WIDGET_LABEL, VISIBILITY_EVENT, payload);
 }
 
+fn emit_dock_hint(window: &WebviewWindow, hint: WidgetDockHint) {
+    let _ = window.emit_to(WIDGET_LABEL, DOCK_HINT_EVENT, hint);
+}
+
+fn emit_mode_changed(window: &WebviewWindow, payload: WidgetModeChanged) {
+    let _ = window.emit_to(WIDGET_LABEL, MODE_CHANGED_EVENT, payload);
+}
+
+fn mark_programmatic_move() {
+    #[cfg(not(target_os = "windows"))]
+    {
+        *PROGRAMMATIC_MOVE_UNTIL.lock_recover() = Some(Instant::now() + PROGRAMMATIC_MOVE_GUARD);
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn is_in_programmatic_move() -> bool {
+    PROGRAMMATIC_MOVE_UNTIL
+        .lock_recover()
+        .is_some_and(|until| Instant::now() < until)
+}
+
+fn pill_size(edge: DockEdge) -> (f64, f64) {
+    match edge {
+        DockEdge::Left | DockEdge::Right => (PILL_SIDE_WIDTH, PILL_SIDE_HEIGHT),
+        DockEdge::Top => (PILL_TOP_WIDTH, PILL_TOP_HEIGHT),
+    }
+}
+
+fn clamp_card_size(width: f64, height: f64) -> (f64, f64) {
+    (
+        width.clamp(MIN_WIDTH, MAX_WIDTH),
+        height.clamp(MIN_HEIGHT, MAX_HEIGHT),
+    )
+}
+
 /// 显示悬浮窗并立即在主线程清理平台残留的非客户区样式（Windows 上 `tao::set_visible(true)`
 /// 会写回 `WS_CAPTION | WS_SYSMENU`，需在其后剥离以去掉右上角关闭按钮鬼影）。
 fn show_window_clean(window: &WebviewWindow) {
@@ -82,6 +263,7 @@ fn show_window_clean(window: &WebviewWindow) {
 }
 
 fn create_window(app: &AppHandle) -> tauri::Result<WebviewWindow> {
+    let always_on_top = ALWAYS_ON_TOP.load(Ordering::Acquire);
     let window = WebviewWindowBuilder::new(
         app,
         WIDGET_LABEL,
@@ -99,7 +281,7 @@ fn create_window(app: &AppHandle) -> tauri::Result<WebviewWindow> {
     .background_color(tauri::window::Color(0, 0, 0, 0))
     // 与卡片同尺寸，不为阴影扩画布，避免系统材质出现第二层外框。
     .shadow(!cfg!(target_os = "windows"))
-    .always_on_top(true)
+    .always_on_top(always_on_top)
     .skip_taskbar(true)
     .visible_on_all_workspaces(true)
     .visible(false)
@@ -108,6 +290,12 @@ fn create_window(app: &AppHandle) -> tauri::Result<WebviewWindow> {
     let seq = REVEAL_SEQ.fetch_add(1, Ordering::AcqRel) + 1;
     PENDING_REVEAL.store(true, Ordering::Release);
     *APPLIED_FRAME.lock_recover() = None;
+    *RUNTIME_STATE.lock_recover() = WidgetRuntimeState::initial();
+    *DRAG_SESSION.lock_recover() = DragSession::default();
+    #[cfg(target_os = "windows")]
+    {
+        *SUBCLASS_APP.lock_recover() = Some(app.clone());
+    }
     platform::init(&window);
 
     let fallback_app = app.clone();
@@ -119,7 +307,13 @@ fn create_window(app: &AppHandle) -> tauri::Result<WebviewWindow> {
             log::debug!("[QuotaWidget] 前端未在超时内回报就绪，按默认尺寸亮相");
             let (monitors, primary) = collect_monitors(&fallback_app);
             let pos = default_position(primary, &monitors, DEFAULT_WIDTH, DEFAULT_HEIGHT);
-            apply_frame(&fallback_window, pos, DEFAULT_WIDTH, DEFAULT_HEIGHT);
+            apply_frame(
+                &fallback_window,
+                pos,
+                DEFAULT_WIDTH,
+                DEFAULT_HEIGHT,
+                SurfaceMode::Card,
+            );
             show_window_clean(&fallback_window);
             emit_visibility(&fallback_window, true);
         }
@@ -127,26 +321,35 @@ fn create_window(app: &AppHandle) -> tauri::Result<WebviewWindow> {
 
     let handle = window.clone();
     window.on_window_event(move |event| match event {
-        // 常驻悬浮窗：失焦不收起，只有关闭请求时才隐藏并同步状态。
+        // 常驻悬浮窗：失焦不收起（贴边预览态除外），只有关闭请求时才隐藏并同步状态。
         tauri::WindowEvent::CloseRequested { api, .. } => {
             api.prevent_close();
             set_enabled(handle.app_handle(), false);
         }
-        // 跨 DPI 显示器拖动时清空缓存并按当前逻辑尺寸重套平台裁剪 / 玻璃效果。
+        // 跨 DPI 显示器拖动时清空缓存并按当前形态与逻辑尺寸重套平台裁剪 / 玻璃效果。
         tauri::WindowEvent::ScaleFactorChanged {
             scale_factor,
             new_inner_size,
             ..
         } => {
             let prev = APPLIED_FRAME.lock_recover().take();
-            let (width, height) = prev.map(|(w, h, _)| (w, h)).unwrap_or_else(|| {
-                let scale = (*scale_factor).max(0.5);
-                (
-                    (new_inner_size.width as f64 / scale).clamp(MIN_WIDTH, MAX_WIDTH),
-                    (new_inner_size.height as f64 / scale).clamp(MIN_HEIGHT, MAX_HEIGHT),
-                )
+            let state = *RUNTIME_STATE.lock_recover();
+            let surface = state.surface_mode();
+            let (width, height) = prev.map(|(w, h, _, _)| (w, h)).unwrap_or_else(|| {
+                if let SurfaceMode::Capsule(edge) = surface {
+                    pill_size(edge)
+                } else {
+                    let scale = (*scale_factor).max(0.5);
+                    clamp_card_size(
+                        new_inner_size.width as f64 / scale,
+                        new_inner_size.height as f64 / scale,
+                    )
+                }
             });
-            platform::apply(&handle, width, height);
+            platform::apply(&handle, width, height, surface);
+        }
+        tauri::WindowEvent::Moved(pos) => {
+            handle_window_moved(&handle, (pos.x, pos.y));
         }
         // 聚焦变化时做一次轻量非客户区样式守卫（Windows 上样式已干净时直接跳过）。
         tauri::WindowEvent::Focused(_) => {
@@ -187,24 +390,64 @@ pub fn show_widget(app: &AppHandle) {
         if PENDING_REVEAL.load(Ordering::Acquire) {
             return;
         }
-        let scale = window.scale_factor().unwrap_or(1.0).max(0.5);
-        let (width, height) = window
-            .inner_size()
-            .ok()
-            .map(|size| (size.width as f64 / scale, size.height as f64 / scale))
-            .filter(|(w, h)| *w > 0.0 && *h > 0.0)
-            .unwrap_or((DEFAULT_WIDTH, DEFAULT_HEIGHT));
-        let clamped_w = width.clamp(MIN_WIDTH, MAX_WIDTH);
-        let clamped_h = height.clamp(MIN_HEIGHT, MAX_HEIGHT);
-        let current_pos = window.outer_position().ok().map(|p| (p.x, p.y));
+        let mut state = *RUNTIME_STATE.lock_recover();
         let (monitors, primary) = collect_monitors(app);
+        // 隐藏前若处于贴边预览，重新显示时干净回到贴边胶囊态。
+        if state.mode == WidgetMode::Peeking {
+            state.mode = WidgetMode::Docked;
+            state.peek_started_at = None;
+            *RUNTIME_STATE.lock_recover() = state;
+        }
+        if state.mode == WidgetMode::Docked {
+            if let Some(saved_dock) = state.dock {
+                if let Some((resolved_dock, _)) = resolve_saved_dock(saved_dock, &monitors, primary)
+                {
+                    let (pw, ph) = pill_size(resolved_dock.edge);
+                    let surface = SurfaceMode::Capsule(resolved_dock.edge);
+                    state.dock = Some(resolved_dock);
+                    *RUNTIME_STATE.lock_recover() = state;
+                    *APPLIED_FRAME.lock_recover() = None;
+                    apply_frame(
+                        &window,
+                        Some((resolved_dock.x, resolved_dock.y)),
+                        pw,
+                        ph,
+                        surface,
+                    );
+                    show_window_clean(&window);
+                    emit_visibility(&window, true);
+                    emit_mode_changed(
+                        &window,
+                        WidgetModeChanged {
+                            mode: WidgetMode::Docked,
+                            dock: Some(resolved_dock),
+                            position: None,
+                        },
+                    );
+                    return;
+                }
+            }
+            // 原贴边已失效（如右侧新增显示器）：降级回自由悬浮态。
+            state.mode = WidgetMode::Floating;
+            state.dock = None;
+            *RUNTIME_STATE.lock_recover() = state;
+        }
+        let (clamped_w, clamped_h) =
+            clamp_card_size(state.last_card_size.0, state.last_card_size.1);
+        let current_pos = window.outer_position().ok().map(|p| (p.x, p.y));
         if let Some(resolved) =
             resolve_position(current_pos, clamped_w, clamped_h, &monitors, primary)
         {
             if current_pos != Some(resolved) {
                 // 隐藏期间显示器拔插或布局变更导致窗口脱离工作区：拉回有效屏并重套尺寸与裁剪。
                 *APPLIED_FRAME.lock_recover() = None;
-                apply_frame(&window, Some(resolved), clamped_w, clamped_h);
+                apply_frame(
+                    &window,
+                    Some(resolved),
+                    clamped_w,
+                    clamped_h,
+                    SurfaceMode::Card,
+                );
             }
         }
         show_window_clean(&window);
@@ -445,28 +688,320 @@ fn nudge_y_within_monitor(y: i32, height: f64, monitor: MonitorWorkArea) -> Opti
     None
 }
 
+/// 选出窗口当前所在显示器（优先中心落入的显示器，其次重叠面积最大者）。
+fn monitor_for_rect(
+    x: i32,
+    y: i32,
+    width: f64,
+    height: f64,
+    monitors: &[MonitorWorkArea],
+) -> Option<MonitorWorkArea> {
+    let mut best: Option<(MonitorWorkArea, i64)> = None;
+    for &m in monitors {
+        let win_w = (width * m.scale).round().max(1.0) as i32;
+        let win_h = (height * m.scale).round().max(1.0) as i32;
+        let slack = (48.0 * m.scale).round() as i32;
+        let overlap_w = (x + win_w).min(m.right + slack) - x.max(m.left - slack);
+        let overlap_h = (y + win_h).min(m.bottom + slack) - y.max(m.top - slack);
+        if overlap_w > 0 && overlap_h > 0 {
+            let cx = x + win_w / 2;
+            let cy = y + win_h / 2;
+            let center_inside = cx >= m.left && cx < m.right && cy >= m.top && cy < m.bottom;
+            let score = (overlap_w as i64) * (overlap_h as i64)
+                + if center_inside { 1_000_000_000 } else { 0 };
+            if best.is_none_or(|(_, best_score)| score > best_score) {
+                best = Some((m, score));
+            }
+        }
+    }
+    best.map(|(m, _)| m)
+}
+
+/// 判断某块显示器的指定边缘在窗口跨度 `[span_start, span_end]` 内是否为真正的桌面外边缘
+/// （即没有另一块显示器紧挨着该边缘拼接，避免跨多屏拖动时在接缝处误吸附）。
+fn is_outer_edge(
+    edge: DockEdge,
+    monitor: MonitorWorkArea,
+    span_start: i32,
+    span_end: i32,
+    monitors: &[MonitorWorkArea],
+) -> bool {
+    for &other in monitors {
+        if other.left == monitor.left
+            && other.top == monitor.top
+            && other.right == monitor.right
+            && other.bottom == monitor.bottom
+        {
+            continue;
+        }
+        let adjacent = match edge {
+            DockEdge::Left => {
+                (other.right - monitor.left).abs() <= MONITOR_SEAM_TOLERANCE
+                    && other.bottom > span_start
+                    && other.top < span_end
+            }
+            DockEdge::Right => {
+                (other.left - monitor.right).abs() <= MONITOR_SEAM_TOLERANCE
+                    && other.bottom > span_start
+                    && other.top < span_end
+            }
+            DockEdge::Top => {
+                (other.bottom - monitor.top).abs() <= MONITOR_SEAM_TOLERANCE
+                    && other.right > span_start
+                    && other.left < span_end
+            }
+        };
+        if adjacent {
+            return false;
+        }
+    }
+    true
+}
+
+/// 拖动时检测窗口是否已贴近或推入某个可吸附的外边缘（左 / 右 / 上）。
+/// 若同时推入角落（如右上角），优先选择深入更深者，深度相同时左右边缘优先于顶部。
+fn detect_dock_edge(
+    x: i32,
+    y: i32,
+    width: f64,
+    height: f64,
+    monitors: &[MonitorWorkArea],
+) -> Option<(DockEdge, MonitorWorkArea)> {
+    let m = monitor_for_rect(x, y, width, height, monitors)?;
+    let win_w = (width * m.scale).round().max(1.0) as i32;
+    let win_h = (height * m.scale).round().max(1.0) as i32;
+    let trigger = (DOCK_TRIGGER_PX * m.scale).round() as i32;
+
+    let mut best: Option<(DockEdge, i32, u8)> = None;
+    let candidates = [
+        (DockEdge::Left, x - m.left, y, y + win_h, 0u8),
+        (DockEdge::Right, m.right - (x + win_w), y, y + win_h, 0u8),
+        (DockEdge::Top, y - m.top, x, x + win_w, 1u8),
+    ];
+    for (edge, dist, span_start, span_end, priority) in candidates {
+        if dist <= trigger && is_outer_edge(edge, m, span_start, span_end, monitors) {
+            let better = match best {
+                None => true,
+                Some((_, best_dist, best_pri)) => {
+                    dist < best_dist || (dist == best_dist && priority < best_pri)
+                }
+            };
+            if better {
+                best = Some((edge, dist, priority));
+            }
+        }
+    }
+    best.map(|(edge, _, _)| (edge, m))
+}
+
+/// 右键「贴边收起」自动挑选离当前窗口最近的可吸附外边缘。
+fn nearest_outer_edge(
+    x: i32,
+    y: i32,
+    width: f64,
+    height: f64,
+    monitors: &[MonitorWorkArea],
+    primary: Option<MonitorWorkArea>,
+) -> Option<(DockEdge, MonitorWorkArea)> {
+    let m = monitor_for_rect(x, y, width, height, monitors)
+        .or(primary)
+        .or_else(|| monitors.first().copied())?;
+    let win_w = (width * m.scale).round().max(1.0) as i32;
+    let win_h = (height * m.scale).round().max(1.0) as i32;
+
+    let mut best: Option<(DockEdge, i32)> = None;
+    let candidates = [
+        (
+            DockEdge::Right,
+            (m.right - (x + win_w)).max(0),
+            y,
+            y + win_h,
+        ),
+        (DockEdge::Left, (x - m.left).max(0), y, y + win_h),
+        // 顶部距离略加权，卡片偏居中靠上时仍优先自然收入左右耳标，除非左右均为多屏内接缝或更贴顶
+        (
+            DockEdge::Top,
+            (y - m.top).max(0).saturating_add((24.0 * m.scale) as i32),
+            x,
+            x + win_w,
+        ),
+    ];
+    for (edge, dist, span_start, span_end) in candidates {
+        if is_outer_edge(edge, m, span_start, span_end, monitors)
+            && best.is_none_or(|(_, best_dist)| dist < best_dist)
+        {
+            best = Some((edge, dist));
+        }
+    }
+    best.map(|(edge, _)| (edge, m))
+}
+
+/// 计算贴边胶囊的停靠坐标与逻辑尺寸：按原卡片中心对齐，严丝合缝贴紧外边缘。
+fn docked_frame(
+    edge: DockEdge,
+    center_x: i32,
+    center_y: i32,
+    m: MonitorWorkArea,
+) -> (WidgetDock, f64, f64) {
+    let (pw, ph) = pill_size(edge);
+    let phys_w = (pw * m.scale).round().max(1.0) as i32;
+    let phys_h = (ph * m.scale).round().max(1.0) as i32;
+    let (x, y) = match edge {
+        DockEdge::Left => {
+            let max_y = (m.bottom - phys_h).max(m.top);
+            (m.left, (center_y - phys_h / 2).clamp(m.top, max_y))
+        }
+        DockEdge::Right => {
+            let max_y = (m.bottom - phys_h).max(m.top);
+            (
+                (m.right - phys_w).max(m.left),
+                (center_y - phys_h / 2).clamp(m.top, max_y),
+            )
+        }
+        DockEdge::Top => {
+            let max_x = (m.right - phys_w).max(m.left);
+            ((center_x - phys_w / 2).clamp(m.left, max_x), m.top)
+        }
+    };
+    (WidgetDock { edge, x, y }, pw, ph)
+}
+
+/// 贴边预览卡片摆放：紧靠胶囊所在边缘留出呼吸间距，并按胶囊中心对齐后夹紧在工作区内。
+fn peeking_frame(dock: WidgetDock, card_w: f64, card_h: f64, m: MonitorWorkArea) -> (i32, i32) {
+    let (pw, ph) = pill_size(dock.edge);
+    let pill_w = (pw * m.scale).round().max(1.0) as i32;
+    let pill_h = (ph * m.scale).round().max(1.0) as i32;
+    let cw = (card_w * m.scale).round().max(1.0) as i32;
+    let ch = (card_h * m.scale).round().max(1.0) as i32;
+    let gap = (PEEK_EDGE_GAP * m.scale).round() as i32;
+
+    let cx = dock.x + pill_w / 2;
+    let cy = dock.y + pill_h / 2;
+    let min_x = m.left + gap;
+    let max_x = (m.right - cw - gap).max(min_x);
+    let min_y = m.top + gap;
+    let max_y = (m.bottom - ch - gap).max(min_y);
+
+    match dock.edge {
+        DockEdge::Left => (min_x, (cy - ch / 2).clamp(min_y, max_y)),
+        DockEdge::Right => (max_x, (cy - ch / 2).clamp(min_y, max_y)),
+        DockEdge::Top => ((cx - cw / 2).clamp(min_x, max_x), min_y),
+    }
+}
+
+/// 从胶囊拖出或手动展开为自由悬浮卡片时，把卡片放到落点中心并保留安全边距，避免立刻再次贴边。
+fn undock_frame(
+    drop_x: i32,
+    drop_y: i32,
+    pill_edge: DockEdge,
+    card_w: f64,
+    card_h: f64,
+    monitors: &[MonitorWorkArea],
+    primary: Option<MonitorWorkArea>,
+) -> Option<(i32, i32)> {
+    let (pw, ph) = pill_size(pill_edge);
+    let m = monitor_for_rect(drop_x, drop_y, pw, ph, monitors)
+        .or(primary)
+        .or_else(|| monitors.first().copied())?;
+    let pill_w = (pw * m.scale).round().max(1.0) as i32;
+    let pill_h = (ph * m.scale).round().max(1.0) as i32;
+    let cw = (card_w * m.scale).round().max(1.0) as i32;
+    let ch = (card_h * m.scale).round().max(1.0) as i32;
+    let margin = (DEFAULT_MARGIN * m.scale).round() as i32;
+
+    let cx = drop_x + pill_w / 2;
+    let cy = drop_y + pill_h / 2;
+    let min_x = (m.left + margin).min((m.right - cw).max(m.left));
+    let max_x = (m.right - cw - margin).max(min_x);
+    let min_y = (m.top + margin).min((m.bottom - ch).max(m.top));
+    let max_y = (m.bottom - ch - margin).max(min_y);
+    Some((
+        (cx - cw / 2).clamp(min_x, max_x),
+        (cy - ch / 2).clamp(min_y, max_y),
+    ))
+}
+
+/// 判断窗口是否已从当前贴边拖离超过指定逻辑距离。
+fn is_pulled_past_undock(
+    x: i32,
+    y: i32,
+    width: f64,
+    height: f64,
+    edge: DockEdge,
+    m: MonitorWorkArea,
+    threshold_logical: f64,
+) -> bool {
+    let threshold = (threshold_logical * m.scale).round() as i32;
+    let win_w = (width * m.scale).round().max(1.0) as i32;
+    let _win_h = (height * m.scale).round().max(1.0) as i32;
+    match edge {
+        DockEdge::Left => x - m.left > threshold,
+        DockEdge::Right => m.right - (x + win_w) > threshold,
+        DockEdge::Top => y - m.top > threshold,
+    }
+}
+
+/// 恢复持久化的贴边状态：优先落回原显示器，显示器拔插后退到主屏同侧；若该侧不再是外边缘则返回 None。
+fn resolve_saved_dock(
+    saved: WidgetDock,
+    monitors: &[MonitorWorkArea],
+    primary: Option<MonitorWorkArea>,
+) -> Option<(WidgetDock, MonitorWorkArea)> {
+    let (pw, ph) = pill_size(saved.edge);
+    let m = if saved.x > -10_000 && saved.y > -10_000 {
+        monitor_for_rect(saved.x, saved.y, pw, ph, monitors)
+    } else {
+        None
+    }
+    .or(primary)
+    .or_else(|| monitors.first().copied())?;
+    let pill_w = (pw * m.scale).round().max(1.0) as i32;
+    let pill_h = (ph * m.scale).round().max(1.0) as i32;
+    let cx = saved.x.saturating_add(pill_w / 2);
+    let cy = saved.y.saturating_add(pill_h / 2);
+    let (resolved, _, _) = docked_frame(saved.edge, cx, cy, m);
+    let (span_start, span_end) = match resolved.edge {
+        DockEdge::Left | DockEdge::Right => (resolved.y, resolved.y + pill_h),
+        DockEdge::Top => (resolved.x, resolved.x + pill_w),
+    };
+    if !is_outer_edge(resolved.edge, m, span_start, span_end, monitors) {
+        return None;
+    }
+    Some((resolved, m))
+}
+
 /// 摆一次窗口：先落位置（跨 DPI 显示器时先切到目标屏）、再按当前屏缩放套尺寸和玻璃/裁剪区域。
-/// 无显式 `position` 且高度变化时，若底部越过所在屏工作区下沿，先向上推回避免被任务栏遮挡。
-fn apply_frame(window: &WebviewWindow, position: Option<(i32, i32)>, width: f64, height: f64) {
-    let width = width.clamp(MIN_WIDTH, MAX_WIDTH);
-    let height = height.clamp(MIN_HEIGHT, MAX_HEIGHT);
+/// 无显式 `position` 且卡片高度变化时，若底部越过所在屏工作区下沿，先向上推回避免被任务栏遮挡。
+fn apply_frame(
+    window: &WebviewWindow,
+    position: Option<(i32, i32)>,
+    width: f64,
+    height: f64,
+    surface: SurfaceMode,
+) {
+    let (width, height) = match surface {
+        SurfaceMode::Card => clamp_card_size(width, height),
+        SurfaceMode::Capsule(edge) => pill_size(edge),
+    };
     if let Some((x, y)) = position {
+        mark_programmatic_move();
         let _ = window.set_position(tauri::PhysicalPosition::new(x, y));
     }
     let scale_bps = (window.scale_factor().unwrap_or(1.0) * 100.0).round() as u32;
-    let next = (width, height, scale_bps);
+    let next = (width, height, scale_bps, surface);
     let prev = *APPLIED_FRAME.lock_recover();
     let changed = prev != Some(next);
     if changed {
-        if position.is_none() {
+        if position.is_none() && surface == SurfaceMode::Card {
             let height_changed =
-                prev.is_none_or(|(_, prev_h, _)| (prev_h - height).abs() > f64::EPSILON);
+                prev.is_none_or(|(_, prev_h, _, _)| (prev_h - height).abs() > f64::EPSILON);
             if height_changed {
                 if let (Ok(pos), Ok(Some(monitor))) =
                     (window.outer_position(), window.current_monitor())
                 {
                     let work = MonitorWorkArea::from_monitor(&monitor);
                     if let Some(nudged_y) = nudge_y_within_monitor(pos.y, height, work) {
+                        mark_programmatic_move();
                         let _ = window.set_position(tauri::PhysicalPosition::new(pos.x, nudged_y));
                     }
                 }
@@ -474,7 +1009,349 @@ fn apply_frame(window: &WebviewWindow, position: Option<(i32, i32)>, width: f64,
         }
         *APPLIED_FRAME.lock_recover() = Some(next);
         let _ = window.set_size(tauri::LogicalSize::new(width, height));
-        platform::apply(window, width, height);
+        platform::apply(window, width, height, surface);
+    }
+}
+
+// ─── 拖动与边缘吸附状态机 ────────────────────────────────────────────────────
+
+fn update_dock_hint(window: &WebviewWindow, hint: WidgetDockHint) {
+    let mut session = DRAG_SESSION.lock_recover();
+    if session.last_hint != Some(hint) {
+        session.last_hint = Some(hint);
+        drop(session);
+        emit_dock_hint(window, hint);
+    }
+}
+
+fn begin_user_drag(app: &AppHandle) {
+    if POSITION_LOCKED.load(Ordering::Acquire) {
+        return;
+    }
+    let Some(window) = widget_window(app) else {
+        return;
+    };
+    let start_pos = window.outer_position().ok().map(|p| (p.x, p.y));
+    let (monitors, primary) = collect_monitors(app);
+    let mut session = DRAG_SESSION.lock_recover();
+    session.active = true;
+    session.moved = false;
+    session.start_pos = start_pos;
+    session.monitors = monitors;
+    session.primary = primary;
+    session.last_hint = None;
+}
+
+fn current_logical_size(state: WidgetRuntimeState) -> (f64, f64) {
+    match (state.mode, state.dock) {
+        (WidgetMode::Docked, Some(dock)) => pill_size(dock.edge),
+        _ => clamp_card_size(state.last_card_size.0, state.last_card_size.1),
+    }
+}
+
+fn handle_window_moved(window: &WebviewWindow, pos: (i32, i32)) {
+    if PENDING_REVEAL.load(Ordering::Acquire)
+        || POSITION_LOCKED.load(Ordering::Acquire)
+        || pos.0 <= -10_000
+        || pos.1 <= -10_000
+    {
+        return;
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let mut session = DRAG_SESSION.lock_recover();
+        if !session.active {
+            return;
+        }
+        if let Some((sx, sy)) = session.start_pos {
+            if (pos.0 - sx).abs() >= 2 || (pos.1 - sy).abs() >= 2 {
+                session.moved = true;
+            }
+        } else {
+            session.moved = true;
+        }
+        if !session.moved {
+            return;
+        }
+        let monitors = session.monitors.clone();
+        drop(session);
+        evaluate_drag_hint(window, pos, &monitors);
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        if is_in_programmatic_move() {
+            return;
+        }
+        let app = window.app_handle().clone();
+        let monitors = {
+            let mut session = DRAG_SESSION.lock_recover();
+            if !session.active {
+                let (mons, primary) = collect_monitors(&app);
+                session.active = true;
+                session.moved = true;
+                session.start_pos = Some(pos);
+                session.monitors = mons;
+                session.primary = primary;
+                session.last_hint = None;
+            } else {
+                session.moved = true;
+            }
+            session.monitors.clone()
+        };
+        evaluate_drag_hint(window, pos, &monitors);
+
+        let seq = DRAG_SETTLE_SEQ.fetch_add(1, Ordering::AcqRel) + 1;
+        tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(DRAG_SETTLE_DELAY).await;
+            if DRAG_SETTLE_SEQ.load(Ordering::Acquire) == seq {
+                let handle = app.clone();
+                let _ = app.run_on_main_thread(move || {
+                    finish_user_drag(&handle);
+                });
+            }
+        });
+    }
+}
+
+fn evaluate_drag_hint(window: &WebviewWindow, pos: (i32, i32), monitors: &[MonitorWorkArea]) {
+    let state = *RUNTIME_STATE.lock_recover();
+    let (w, h) = current_logical_size(state);
+    let hint = match state.mode {
+        WidgetMode::Floating => {
+            let preview_edge = detect_dock_edge(pos.0, pos.1, w, h, monitors).map(|(e, _)| e);
+            WidgetDockHint {
+                preview_edge,
+                undock_ready: false,
+            }
+        }
+        WidgetMode::Peeking => {
+            let preview_edge = detect_dock_edge(pos.0, pos.1, w, h, monitors).map(|(e, _)| e);
+            WidgetDockHint {
+                preview_edge,
+                undock_ready: false,
+            }
+        }
+        WidgetMode::Docked => {
+            let current_edge = state.dock.map(|d| d.edge);
+            let other_edge = detect_dock_edge(pos.0, pos.1, w, h, monitors)
+                .map(|(e, _)| e)
+                .filter(|&e| Some(e) != current_edge);
+            let undock_ready = other_edge.is_none()
+                && current_edge.is_some_and(|edge| {
+                    monitor_for_rect(pos.0, pos.1, w, h, monitors).is_some_and(|m| {
+                        is_pulled_past_undock(pos.0, pos.1, w, h, edge, m, UNDOCK_THRESHOLD_PX)
+                    })
+                });
+            WidgetDockHint {
+                preview_edge: other_edge,
+                undock_ready,
+            }
+        }
+    };
+    update_dock_hint(window, hint);
+}
+
+fn transition_to_docked(
+    window: &WebviewWindow,
+    edge: DockEdge,
+    center_x: i32,
+    center_y: i32,
+    monitor: MonitorWorkArea,
+) {
+    let (dock, pw, ph) = docked_frame(edge, center_x, center_y, monitor);
+    {
+        let mut state = RUNTIME_STATE.lock_recover();
+        state.mode = WidgetMode::Docked;
+        state.dock = Some(dock);
+        state.peek_started_at = None;
+    }
+    *APPLIED_FRAME.lock_recover() = None;
+    apply_frame(
+        window,
+        Some((dock.x, dock.y)),
+        pw,
+        ph,
+        SurfaceMode::Capsule(edge),
+    );
+    emit_mode_changed(
+        window,
+        WidgetModeChanged {
+            mode: WidgetMode::Docked,
+            dock: Some(dock),
+            position: None,
+        },
+    );
+}
+
+fn transition_to_floating(window: &WebviewWindow, pos: (i32, i32), card_w: f64, card_h: f64) {
+    let (cw, ch) = clamp_card_size(card_w, card_h);
+    {
+        let mut state = RUNTIME_STATE.lock_recover();
+        state.mode = WidgetMode::Floating;
+        state.dock = None;
+        state.peek_started_at = None;
+        state.last_card_size = (cw, ch);
+    }
+    *APPLIED_FRAME.lock_recover() = None;
+    apply_frame(window, Some(pos), cw, ch, SurfaceMode::Card);
+    emit_mode_changed(
+        window,
+        WidgetModeChanged {
+            mode: WidgetMode::Floating,
+            dock: None,
+            position: Some(WidgetPosition { x: pos.0, y: pos.1 }),
+        },
+    );
+}
+
+fn finish_user_drag(app: &AppHandle) {
+    let (was_active, was_moved, monitors, primary) = {
+        let mut session = DRAG_SESSION.lock_recover();
+        let active = session.active;
+        let moved = session.moved;
+        let monitors = if session.monitors.is_empty() {
+            collect_monitors(app).0
+        } else {
+            std::mem::take(&mut session.monitors)
+        };
+        let primary = session.primary.take().or_else(|| collect_monitors(app).1);
+        session.active = false;
+        session.moved = false;
+        session.start_pos = None;
+        session.last_hint = None;
+        (active, moved, monitors, primary)
+    };
+    let Some(window) = widget_window(app) else {
+        return;
+    };
+    emit_dock_hint(&window, WidgetDockHint::none());
+    if !was_active || !was_moved || POSITION_LOCKED.load(Ordering::Acquire) {
+        return;
+    }
+    let Ok(raw_pos) = window.outer_position() else {
+        return;
+    };
+    let pos = (raw_pos.x, raw_pos.y);
+    if pos.0 <= -10_000 || pos.1 <= -10_000 {
+        return;
+    }
+
+    let state = *RUNTIME_STATE.lock_recover();
+    let (w, h) = current_logical_size(state);
+    match state.mode {
+        WidgetMode::Floating => {
+            if let Some((edge, m)) = detect_dock_edge(pos.0, pos.1, w, h, &monitors) {
+                let win_w = (w * m.scale).round().max(1.0) as i32;
+                let win_h = (h * m.scale).round().max(1.0) as i32;
+                transition_to_docked(&window, edge, pos.0 + win_w / 2, pos.1 + win_h / 2, m);
+            }
+        }
+        WidgetMode::Peeking => {
+            if let Some((edge, m)) = detect_dock_edge(pos.0, pos.1, w, h, &monitors) {
+                let win_w = (w * m.scale).round().max(1.0) as i32;
+                let win_h = (h * m.scale).round().max(1.0) as i32;
+                transition_to_docked(&window, edge, pos.0 + win_w / 2, pos.1 + win_h / 2, m);
+                return;
+            }
+            let detached = state.dock.is_none_or(|dock| {
+                monitor_for_rect(pos.0, pos.1, w, h, &monitors).is_none_or(|m| {
+                    is_pulled_past_undock(
+                        pos.0,
+                        pos.1,
+                        w,
+                        h,
+                        dock.edge,
+                        m,
+                        PEEK_DETACH_THRESHOLD_PX,
+                    )
+                })
+            });
+            if detached {
+                let resolved = resolve_position(Some((pos.0, pos.1)), w, h, &monitors, primary)
+                    .unwrap_or((pos.0, pos.1));
+                transition_to_floating(&window, resolved, w, h);
+            } else if let Some(dock) = state.dock {
+                if let Some(m) = monitor_for_rect(pos.0, pos.1, w, h, &monitors) {
+                    let win_w = (w * m.scale).round().max(1.0) as i32;
+                    let win_h = (h * m.scale).round().max(1.0) as i32;
+                    let (updated_dock, _, _) =
+                        docked_frame(dock.edge, pos.0 + win_w / 2, pos.1 + win_h / 2, m);
+                    let peek_pos = peeking_frame(updated_dock, w, h, m);
+                    {
+                        let mut st = RUNTIME_STATE.lock_recover();
+                        st.dock = Some(updated_dock);
+                    }
+                    apply_frame(&window, Some(peek_pos), w, h, SurfaceMode::Card);
+                    emit_mode_changed(
+                        &window,
+                        WidgetModeChanged {
+                            mode: WidgetMode::Peeking,
+                            dock: Some(updated_dock),
+                            position: None,
+                        },
+                    );
+                }
+            }
+        }
+        WidgetMode::Docked => {
+            let Some(current_dock) = state.dock else {
+                return;
+            };
+            let (pw, ph) = pill_size(current_dock.edge);
+            // 1. 跨到另一侧外边缘松手：直接切到新边缘吸附
+            if let Some((other_edge, m)) = detect_dock_edge(pos.0, pos.1, pw, ph, &monitors) {
+                if other_edge != current_dock.edge {
+                    let pill_w = (pw * m.scale).round().max(1.0) as i32;
+                    let pill_h = (ph * m.scale).round().max(1.0) as i32;
+                    transition_to_docked(
+                        &window,
+                        other_edge,
+                        pos.0 + pill_w / 2,
+                        pos.1 + pill_h / 2,
+                        m,
+                    );
+                    return;
+                }
+            }
+            // 2. 拖离当前边缘超过阈值：在落点展开还原为正常悬浮卡片
+            let target_monitor = monitor_for_rect(pos.0, pos.1, pw, ph, &monitors)
+                .or(primary)
+                .or_else(|| monitors.first().copied());
+            let pulled_out = target_monitor.is_none_or(|m| {
+                is_pulled_past_undock(
+                    pos.0,
+                    pos.1,
+                    pw,
+                    ph,
+                    current_dock.edge,
+                    m,
+                    UNDOCK_THRESHOLD_PX,
+                )
+            });
+            if pulled_out {
+                let (cw, ch) = state.last_card_size;
+                if let Some(card_pos) =
+                    undock_frame(pos.0, pos.1, current_dock.edge, cw, ch, &monitors, primary)
+                {
+                    transition_to_floating(&window, card_pos, cw, ch);
+                }
+                return;
+            }
+            // 3. 沿同一条边缘微调：保持贴边并更新停靠锚点
+            if let Some(m) = target_monitor {
+                let pill_w = (pw * m.scale).round().max(1.0) as i32;
+                let pill_h = (ph * m.scale).round().max(1.0) as i32;
+                transition_to_docked(
+                    &window,
+                    current_dock.edge,
+                    pos.0 + pill_w / 2,
+                    pos.1 + pill_h / 2,
+                    m,
+                );
+            }
+        }
     }
 }
 
@@ -488,7 +1365,7 @@ pub struct WidgetGlass {
     pub platform: &'static str,
 }
 
-/// `quota_widget_bootstrap` / `quota_widget_ready` 的回执：玻璃模式、平台，外加面板文案。
+/// `quota_widget_bootstrap` / `quota_widget_ready` 的回执：玻璃模式、平台、文案与窗口态。
 ///
 /// 悬浮窗不加载界面的 i18n（和托盘面板一样，文案由后端下发），而
 /// `tray_panel_state` 里没有文案，首帧随 `bootstrap` / `ready` 下发，后续语言变化经 `CHANGED_EVENT` 同步。
@@ -498,17 +1375,24 @@ pub struct WidgetReady {
     pub glass: &'static str,
     pub platform: &'static str,
     pub texts: crate::tray_panel::PanelTexts,
+    pub always_on_top: bool,
+    pub mode: WidgetMode,
+    pub dock: Option<WidgetDock>,
 }
 
 fn current_widget_ready() -> WidgetReady {
+    let state = *RUNTIME_STATE.lock_recover();
     WidgetReady {
         glass: platform::glass(),
         platform: std::env::consts::OS,
         texts: crate::tray_panel::PanelTexts::current(),
+        always_on_top: ALWAYS_ON_TOP.load(Ordering::Acquire),
+        mode: state.mode,
+        dock: state.dock,
     }
 }
 
-#[derive(Debug, Clone, Copy, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WidgetPosition {
     pub x: i32,
@@ -522,33 +1406,74 @@ pub fn quota_widget_bootstrap() -> WidgetReady {
     current_widget_ready()
 }
 
-/// 前端加载完成：摆好校验后的位置和实测的尺寸，然后显示。返回玻璃模式与文案给前端。
+/// 前端加载完成：应用置顶/锁定/贴边态，摆好校验后的位置和实测的尺寸，然后显示。
 #[tauri::command]
 pub fn quota_widget_ready(
     app: AppHandle,
     position: Option<WidgetPosition>,
     width: f64,
     height: f64,
+    always_on_top: Option<bool>,
+    locked: Option<bool>,
+    dock: Option<WidgetDock>,
 ) -> WidgetReady {
-    let info = current_widget_ready();
     let Some(window) = widget_window(&app) else {
-        return info;
+        return current_widget_ready();
     };
-    let clamped_w = width.clamp(MIN_WIDTH, MAX_WIDTH);
-    let clamped_h = height.clamp(MIN_HEIGHT, MAX_HEIGHT);
+    let on_top = always_on_top.unwrap_or(true);
+    ALWAYS_ON_TOP.store(on_top, Ordering::Release);
+    let _ = window.set_always_on_top(on_top);
+    if let Some(is_locked) = locked {
+        POSITION_LOCKED.store(is_locked, Ordering::Release);
+    }
+
+    let (clamped_w, clamped_h) = clamp_card_size(width, height);
     let (monitors, primary) = collect_monitors(&app);
-    let resolved = resolve_position(
-        position.map(|p| (p.x, p.y)),
-        clamped_w,
-        clamped_h,
-        &monitors,
-        primary,
-    );
-    apply_frame(&window, resolved, clamped_w, clamped_h);
+    let mut restored_dock = None;
+    if let Some(saved_dock) = dock {
+        if let Some((resolved_dock, _)) = resolve_saved_dock(saved_dock, &monitors, primary) {
+            let (pw, ph) = pill_size(resolved_dock.edge);
+            {
+                let mut state = RUNTIME_STATE.lock_recover();
+                state.mode = WidgetMode::Docked;
+                state.dock = Some(resolved_dock);
+                state.peek_started_at = None;
+                state.last_card_size = (clamped_w, clamped_h);
+            }
+            *APPLIED_FRAME.lock_recover() = None;
+            apply_frame(
+                &window,
+                Some((resolved_dock.x, resolved_dock.y)),
+                pw,
+                ph,
+                SurfaceMode::Capsule(resolved_dock.edge),
+            );
+            restored_dock = Some(resolved_dock);
+        }
+    }
+
+    if restored_dock.is_none() {
+        {
+            let mut state = RUNTIME_STATE.lock_recover();
+            state.mode = WidgetMode::Floating;
+            state.dock = None;
+            state.peek_started_at = None;
+            state.last_card_size = (clamped_w, clamped_h);
+        }
+        let resolved = resolve_position(
+            position.map(|p| (p.x, p.y)),
+            clamped_w,
+            clamped_h,
+            &monitors,
+            primary,
+        );
+        apply_frame(&window, resolved, clamped_w, clamped_h, SurfaceMode::Card);
+    }
+
     if PENDING_REVEAL.swap(false, Ordering::AcqRel) {
         show_window_clean(&window);
     }
-    info
+    current_widget_ready()
 }
 
 /// 只更新这个窗口的材质外观，主窗口和用户主题设置不受影响。
@@ -563,26 +1488,232 @@ pub fn quota_widget_appearance(app: AppHandle, dark: bool) -> WidgetGlass {
     }
 }
 
-/// 内容变了（数据到货、深浅色切换）：窗口跟着内容改尺寸。
+/// 内容变了（数据到货、深浅色切换）：窗口跟着内容改尺寸（胶囊态下忽略卡片尺寸回报）。
 #[tauri::command]
 pub fn quota_widget_layout(app: AppHandle, width: f64, height: f64) {
-    if let Some(window) = widget_window(&app) {
-        apply_frame(&window, None, width, height);
+    let Some(window) = widget_window(&app) else {
+        return;
+    };
+    let (cw, ch) = clamp_card_size(width, height);
+    let state = {
+        let mut st = RUNTIME_STATE.lock_recover();
+        if width >= MIN_WIDTH {
+            st.last_card_size = (cw, ch);
+        }
+        *st
+    };
+    match state.mode {
+        WidgetMode::Docked => {}
+        WidgetMode::Floating => {
+            apply_frame(&window, None, cw, ch, SurfaceMode::Card);
+        }
+        WidgetMode::Peeking => {
+            if let Some(dock) = state.dock {
+                let (monitors, primary) = collect_monitors(&app);
+                let (pw, ph) = pill_size(dock.edge);
+                if let Some(m) = monitor_for_rect(dock.x, dock.y, pw, ph, &monitors).or(primary) {
+                    let pos = peeking_frame(dock, cw, ch, m);
+                    apply_frame(&window, Some(pos), cw, ch, SurfaceMode::Card);
+                    return;
+                }
+            }
+            apply_frame(&window, None, cw, ch, SurfaceMode::Card);
+        }
     }
 }
 
-/// 将悬浮窗移回主屏右上角默认工作区并按当前尺寸套用布局。
+/// 切换悬浮窗是否始终置顶显示。
+#[tauri::command]
+pub fn quota_widget_set_always_on_top(app: AppHandle, always_on_top: bool) {
+    ALWAYS_ON_TOP.store(always_on_top, Ordering::Release);
+    if let Some(window) = widget_window(&app) {
+        let _ = window.set_always_on_top(always_on_top);
+    }
+}
+
+/// 同步位置锁定状态（锁定时后端禁用边缘自动吸附与脱离判定）。
+#[tauri::command]
+pub fn quota_widget_set_locked(locked: bool) {
+    POSITION_LOCKED.store(locked, Ordering::Release);
+}
+
+/// 主动将悬浮窗吸附收起到指定边缘（未传则自动选择最近的可吸附外边缘）。
+#[tauri::command]
+pub fn quota_widget_dock(app: AppHandle, edge: Option<DockEdge>) {
+    let Some(window) = widget_window(&app) else {
+        return;
+    };
+    let state = *RUNTIME_STATE.lock_recover();
+    let (w, h) = current_logical_size(state);
+    let (monitors, primary) = collect_monitors(&app);
+    let pos = window.outer_position().ok().map(|p| (p.x, p.y));
+    let target = match edge {
+        Some(explicit) => {
+            let m = pos
+                .and_then(|(x, y)| monitor_for_rect(x, y, w, h, &monitors))
+                .or(primary)
+                .or_else(|| monitors.first().copied());
+            m.map(|mon| (explicit, mon))
+        }
+        None => {
+            let (x, y) = pos
+                .or_else(|| default_position(primary, &monitors, w, h))
+                .unwrap_or((0, 0));
+            nearest_outer_edge(x, y, w, h, &monitors, primary)
+        }
+    };
+    let Some((dock_edge, m)) = target else {
+        return;
+    };
+    let win_w = (w * m.scale).round().max(1.0) as i32;
+    let win_h = (h * m.scale).round().max(1.0) as i32;
+    let (cx, cy) = pos
+        .map(|(x, y)| (x + win_w / 2, y + win_h / 2))
+        .unwrap_or(((m.left + m.right) / 2, m.top + (m.bottom - m.top) / 4));
+    transition_to_docked(&window, dock_edge, cx, cy, m);
+}
+
+/// 取消贴边，将胶囊或贴边预览展开为自由悬浮卡片。
+#[tauri::command]
+pub fn quota_widget_undock(app: AppHandle) {
+    let Some(window) = widget_window(&app) else {
+        return;
+    };
+    let state = *RUNTIME_STATE.lock_recover();
+    if state.mode == WidgetMode::Floating {
+        return;
+    }
+    let (monitors, primary) = collect_monitors(&app);
+    let (cw, ch) = state.last_card_size;
+    let pos = if let Some(dock) = state.dock {
+        undock_frame(dock.x, dock.y, dock.edge, cw, ch, &monitors, primary)
+    } else {
+        default_position(primary, &monitors, cw, ch)
+    };
+    if let Some(card_pos) = pos {
+        transition_to_floating(&window, card_pos, cw, ch);
+    }
+}
+
+/// 单击贴边胶囊：在边缘原地展开完整卡片预览，并获取焦点以便失焦时自动缩回。
+#[tauri::command]
+pub fn quota_widget_peek(app: AppHandle) {
+    let Some(window) = widget_window(&app) else {
+        return;
+    };
+    let state = *RUNTIME_STATE.lock_recover();
+    if state.mode != WidgetMode::Docked {
+        return;
+    }
+    let Some(dock) = state.dock else {
+        return;
+    };
+    let (monitors, primary) = collect_monitors(&app);
+    let (pw, ph) = pill_size(dock.edge);
+    let Some(m) = monitor_for_rect(dock.x, dock.y, pw, ph, &monitors)
+        .or(primary)
+        .or_else(|| monitors.first().copied())
+    else {
+        return;
+    };
+    let (cw, ch) = clamp_card_size(state.last_card_size.0, state.last_card_size.1);
+    let peek_pos = peeking_frame(dock, cw, ch, m);
+    {
+        let mut st = RUNTIME_STATE.lock_recover();
+        st.mode = WidgetMode::Peeking;
+        st.peek_started_at = Some(Instant::now());
+    }
+    *APPLIED_FRAME.lock_recover() = None;
+    apply_frame(&window, Some(peek_pos), cw, ch, SurfaceMode::Card);
+    let _ = window.set_focus();
+    emit_mode_changed(
+        &window,
+        WidgetModeChanged {
+            mode: WidgetMode::Peeking,
+            dock: Some(dock),
+            position: None,
+        },
+    );
+}
+
+/// 贴边预览失焦 / 按 Esc / 点击收起：折回原贴边胶囊（拖动中与展开瞬间宽限期内忽略）。
+#[tauri::command]
+pub fn quota_widget_collapse_peek(app: AppHandle, force: Option<bool>) {
+    if DRAG_SESSION.lock_recover().active {
+        return;
+    }
+    let Some(window) = widget_window(&app) else {
+        return;
+    };
+    let state = *RUNTIME_STATE.lock_recover();
+    if state.mode != WidgetMode::Peeking {
+        return;
+    }
+    if !force.unwrap_or(false)
+        && state
+            .peek_started_at
+            .is_some_and(|at| at.elapsed() < PEEK_BLUR_GRACE)
+    {
+        return;
+    }
+    let Some(dock) = state.dock else {
+        return;
+    };
+    let (pw, ph) = pill_size(dock.edge);
+    {
+        let mut st = RUNTIME_STATE.lock_recover();
+        st.mode = WidgetMode::Docked;
+        st.peek_started_at = None;
+    }
+    *APPLIED_FRAME.lock_recover() = None;
+    apply_frame(
+        &window,
+        Some((dock.x, dock.y)),
+        pw,
+        ph,
+        SurfaceMode::Capsule(dock.edge),
+    );
+    emit_mode_changed(
+        &window,
+        WidgetModeChanged {
+            mode: WidgetMode::Docked,
+            dock: Some(dock),
+            position: None,
+        },
+    );
+}
+
+/// 将悬浮窗移回主屏右上角默认工作区并按当前尺寸套用布局（若处于贴边态会同步还原为自由悬浮）。
 #[tauri::command]
 pub fn quota_widget_reset_position(app: AppHandle, width: f64, height: f64) {
     let Some(window) = widget_window(&app) else {
         return;
     };
-    let clamped_w = width.clamp(MIN_WIDTH, MAX_WIDTH);
-    let clamped_h = height.clamp(MIN_HEIGHT, MAX_HEIGHT);
+    let prev_card = RUNTIME_STATE.lock_recover().last_card_size;
+    let (clamped_w, clamped_h) = if width >= MIN_WIDTH {
+        clamp_card_size(width, height)
+    } else {
+        clamp_card_size(prev_card.0, prev_card.1)
+    };
     let (monitors, primary) = collect_monitors(&app);
     let pos = default_position(primary, &monitors, clamped_w, clamped_h);
+    {
+        let mut st = RUNTIME_STATE.lock_recover();
+        st.mode = WidgetMode::Floating;
+        st.dock = None;
+        st.peek_started_at = None;
+        st.last_card_size = (clamped_w, clamped_h);
+    }
     *APPLIED_FRAME.lock_recover() = None;
-    apply_frame(&window, pos, clamped_w, clamped_h);
+    apply_frame(&window, pos, clamped_w, clamped_h, SurfaceMode::Card);
+    emit_mode_changed(
+        &window,
+        WidgetModeChanged {
+            mode: WidgetMode::Floating,
+            dock: None,
+            position: pos.map(|(x, y)| WidgetPosition { x, y }),
+        },
+    );
 }
 
 /// 刷新各家额度（在用的 + 开了自动查询的脚本供应商），写进缓存；前端随后取状态。
@@ -803,8 +1934,12 @@ mod platform {
         });
     }
 
-    /// 窗口改了尺寸：玻璃跟着铺满内容区。
-    pub fn apply(window: &WebviewWindow, _width: f64, _height: f64) {
+    /// 窗口改了尺寸或切换卡片/胶囊形态：玻璃跟着铺满内容区并更新圆角。
+    pub fn apply(window: &WebviewWindow, width: f64, height: f64, surface: super::SurfaceMode) {
+        let radius = match surface {
+            super::SurfaceMode::Card => RADIUS,
+            super::SurfaceMode::Capsule(_) => (width.min(height) / 2.0).max(RADIUS),
+        };
         let target = window.clone();
         let _ = window.run_on_main_thread(move || {
             let Some(mtm) = MainThreadMarker::new() else {
@@ -834,6 +1969,21 @@ mod platform {
                         NSPoint::new(0.0, 0.0),
                         NSSize::new(bounds.size.width, bounds.size.height),
                     ));
+                    if view.respondsToSelector(sel!(setCornerRadius:)) {
+                        // SAFETY: 已确认响应 `setCornerRadius:`，参数类型为 CGFloat。
+                        unsafe {
+                            let _: () = msg_send![&**view, setCornerRadius: radius];
+                        }
+                    } else {
+                        // SAFETY: 退回 CALayer 圆角更新。
+                        unsafe {
+                            let layer: *mut AnyObject = msg_send![&**view, layer];
+                            if !layer.is_null() {
+                                let _: () = msg_send![layer, setCornerRadius: radius];
+                                let _: () = msg_send![layer, setMasksToBounds: true];
+                            }
+                        }
+                    }
                 }
             });
         });
@@ -843,13 +1993,15 @@ mod platform {
 #[cfg(target_os = "windows")]
 mod platform {
     use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Mutex;
 
     use tauri::WebviewWindow;
     use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
     use windows_sys::Win32::Graphics::Dwm::{
-        DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DWMSBT_TRANSIENTWINDOW,
+        DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DWMSBT_NONE, DWMSBT_TRANSIENTWINDOW,
         DWMWA_BORDER_COLOR, DWMWA_CAPTION_COLOR, DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_TEXT_COLOR,
-        DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
+        DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND,
+        DWMWCP_ROUND,
     };
     use windows_sys::Win32::Graphics::Gdi::{
         ClientToScreen, CreateRoundRectRgn, DeleteObject, SetWindowRgn,
@@ -860,9 +2012,13 @@ mod platform {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         DefWindowProcW, GetWindowLongW, GetWindowRect, SetWindowLongW, SetWindowPos, GWL_EXSTYLE,
         GWL_STYLE, STYLESTRUCT, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-        SWP_NOZORDER, WM_NCACTIVATE, WM_NCDESTROY, WM_NCPAINT, WM_STYLECHANGING, WS_CAPTION,
-        WS_EX_WINDOWEDGE, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
+        SWP_NOZORDER, WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_NCACTIVATE, WM_NCDESTROY, WM_NCPAINT,
+        WM_STYLECHANGING, WS_CAPTION, WS_EX_WINDOWEDGE, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP,
+        WS_SYSMENU, WS_THICKFRAME,
     };
+
+    use super::{DockEdge, SurfaceMode};
+    use crate::sync_utils::MutexExt;
 
     const RADIUS: f64 = 8.0;
     /// 悬浮窗专用 Win32 子类 ID（"CSQW"），仅挂在 `quota-widget` 窗口上。
@@ -871,6 +2027,7 @@ mod platform {
     const STRIP_STYLES: u32 =
         WS_CAPTION | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU;
     static ACRYLIC: AtomicBool = AtomicBool::new(false);
+    static SURFACE_MODE: Mutex<SurfaceMode> = Mutex::new(SurfaceMode::Card);
 
     pub fn glass() -> &'static str {
         if ACRYLIC.load(Ordering::Acquire) {
@@ -886,6 +2043,7 @@ mod platform {
     /// - `WM_NCPAINT`：屏蔽经典非客户区重绘，防止残留白色标题条或标题文字落到 GDI 表面。
     /// - `WM_NCACTIVATE`：按微软文档传入 `lParam = -1` 调用 `DefWindowProcW`，只更新窗口激活状态
     ///   （保证 Windows 11 DWM Acrylic 实时模糊在聚焦/失焦后都保持通透），不绘制顶部 ~22px 白色标题带。
+    /// - `WM_ENTERSIZEMOVE` / `WM_EXITSIZEMOVE`：精准感知用户拖拽起止，零延迟完成边缘吸附与拖出还原。
     /// - `WM_NCDESTROY`：窗口销毁前摘除子类并继续交给 tao 清理。
     unsafe extern "system" fn widget_chrome_subclass(
         hwnd: HWND,
@@ -906,6 +2064,21 @@ mod platform {
             }
             WM_NCPAINT => return 0,
             WM_NCACTIVATE => return DefWindowProcW(hwnd, msg, wparam, -1),
+            WM_ENTERSIZEMOVE => {
+                if let Some(app) = super::SUBCLASS_APP.lock_recover().clone() {
+                    super::begin_user_drag(&app);
+                }
+            }
+            WM_EXITSIZEMOVE => {
+                let res = DefSubclassProc(hwnd, msg, wparam, lparam);
+                if let Some(app) = super::SUBCLASS_APP.lock_recover().clone() {
+                    let handle = app.clone();
+                    let _ = app.run_on_main_thread(move || {
+                        super::finish_user_drag(&handle);
+                    });
+                }
+                return res;
+            }
             WM_NCDESTROY => {
                 RemoveWindowSubclass(hwnd, Some(widget_chrome_subclass), CHROME_SUBCLASS_ID);
             }
@@ -917,6 +2090,51 @@ mod platform {
     /// 幂等挂载子类（仅应在窗口所属主线程调用）。
     unsafe fn ensure_chrome_subclass(hwnd: HWND) {
         SetWindowSubclass(hwnd, Some(widget_chrome_subclass), CHROME_SUBCLASS_ID, 0);
+    }
+
+    /// 按当前卡片/胶囊形态应用 DWM 材质与圆角：
+    /// - 卡片态使用原生 Acrylic（`DWMSBT_TRANSIENTWINDOW`）+ 8px 圆角（`DWMWCP_ROUND`）；
+    /// - 胶囊态关闭矩形 DWM 面板（`DWMSBT_NONE` + `DWMWCP_DONOTROUND`），交由 WebView2
+    ///   DirectComposition 逐像素透明绘制抗锯齿椭圆与高光边，杜绝四角矩形毛玻璃伪影。
+    unsafe fn apply_dwm_surface(hwnd: isize, surface: SurfaceMode) {
+        if !ACRYLIC.load(Ordering::Acquire) {
+            return;
+        }
+        let none = DWMWA_COLOR_NONE;
+        let (backdrop, corners) = match surface {
+            SurfaceMode::Card => (DWMSBT_TRANSIENTWINDOW as u32, DWMWCP_ROUND),
+            SurfaceMode::Capsule(_) => (DWMSBT_NONE as u32, DWMWCP_DONOTROUND),
+        };
+        DwmSetWindowAttribute(
+            hwnd as _,
+            DWMWA_SYSTEMBACKDROP_TYPE as u32,
+            &backdrop as *const _ as _,
+            std::mem::size_of_val(&backdrop) as u32,
+        );
+        DwmSetWindowAttribute(
+            hwnd as _,
+            DWMWA_BORDER_COLOR as u32,
+            &none as *const _ as _,
+            std::mem::size_of_val(&none) as u32,
+        );
+        DwmSetWindowAttribute(
+            hwnd as _,
+            DWMWA_CAPTION_COLOR as u32,
+            &none as *const _ as _,
+            std::mem::size_of_val(&none) as u32,
+        );
+        DwmSetWindowAttribute(
+            hwnd as _,
+            DWMWA_TEXT_COLOR as u32,
+            &none as *const _ as _,
+            std::mem::size_of_val(&none) as u32,
+        );
+        DwmSetWindowAttribute(
+            hwnd as _,
+            DWMWA_WINDOW_CORNER_PREFERENCE as u32,
+            &corners as *const _ as _,
+            std::mem::size_of_val(&corners) as u32,
+        );
     }
 
     /// 剥离 tao 写回的非客户区标题栏与系统菜单样式并切为 `WS_POPUP`，彻底避免 DWM 在顶部
@@ -946,38 +2164,15 @@ mod platform {
                 SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
             );
         }
-        if (dirty || force_dwm) && ACRYLIC.load(Ordering::Acquire) {
-            let none = DWMWA_COLOR_NONE;
-            let corners = DWMWCP_ROUND;
-            DwmSetWindowAttribute(
-                hwnd as _,
-                DWMWA_BORDER_COLOR as u32,
-                &none as *const _ as _,
-                std::mem::size_of_val(&none) as u32,
-            );
-            DwmSetWindowAttribute(
-                hwnd as _,
-                DWMWA_CAPTION_COLOR as u32,
-                &none as *const _ as _,
-                std::mem::size_of_val(&none) as u32,
-            );
-            DwmSetWindowAttribute(
-                hwnd as _,
-                DWMWA_TEXT_COLOR as u32,
-                &none as *const _ as _,
-                std::mem::size_of_val(&none) as u32,
-            );
-            DwmSetWindowAttribute(
-                hwnd as _,
-                DWMWA_WINDOW_CORNER_PREFERENCE as u32,
-                &corners as *const _ as _,
-                std::mem::size_of_val(&corners) as u32,
-            );
+        if dirty || force_dwm {
+            let surface = *SURFACE_MODE.lock_recover();
+            apply_dwm_surface(hwnd, surface);
         }
     }
 
     pub fn init(window: &WebviewWindow) {
         ACRYLIC.store(false, Ordering::Release);
+        *SURFACE_MODE.lock_recover() = SurfaceMode::Card;
         let Ok(hwnd) = window.hwnd() else {
             return;
         };
@@ -1012,7 +2207,7 @@ mod platform {
             strip_non_client_chrome(hwnd.0 as isize, true);
         }
         // 在窗口所属主线程挂载 Win32 子类，确保首次 `show()` 前就能拦截 `WM_STYLECHANGING`
-        // 与 `WM_NCACTIVATE` / `WM_NCPAINT`。
+        // 与 `WM_NCACTIVATE` / `WM_NCPAINT` / `WM_ENTERSIZEMOVE` / `WM_EXITSIZEMOVE`。
         let target = window.clone();
         let _ = window.run_on_main_thread(move || {
             let Ok(hwnd) = target.hwnd() else {
@@ -1072,8 +2267,9 @@ mod platform {
         }
     }
 
-    /// 每次尺寸更新时确保非客户区样式保持剥离；非 Acrylic 降级模式按新尺寸裁剪圆角。
-    pub fn apply(window: &WebviewWindow, width: f64, height: f64) {
+    /// 每次尺寸或卡片/胶囊形态更新时同步非客户区样式、DWM 材质或非 Acrylic 裁剪区域。
+    pub fn apply(window: &WebviewWindow, width: f64, height: f64, surface: SurfaceMode) {
+        *SURFACE_MODE.lock_recover() = surface;
         let target = window.clone();
         let _ = window.run_on_main_thread(move || {
             let Ok(hwnd) = target.hwnd() else {
@@ -1099,8 +2295,43 @@ mod platform {
                 let y = origin.y - outer.top;
                 let w = (width * scale).round() as i32;
                 let h = (height * scale).round() as i32;
-                let diameter = (RADIUS * 2.0 * scale).round() as i32;
-                let region = CreateRoundRectRgn(x, y, x + w + 1, y + h + 1, diameter, diameter);
+                let region = match surface {
+                    SurfaceMode::Card => {
+                        let diameter = (RADIUS * 2.0 * scale).round() as i32;
+                        CreateRoundRectRgn(x, y, x + w + 1, y + h + 1, diameter, diameter)
+                    }
+                    SurfaceMode::Capsule(edge) => {
+                        // 靠屏边一侧向外延伸圆角半径让系统裁平，桌面侧保留完整半圆弧。
+                        let radius = ((width.min(height) / 2.0) * scale).round().max(1.0) as i32;
+                        let diameter = radius * 2;
+                        match edge {
+                            DockEdge::Right => CreateRoundRectRgn(
+                                x,
+                                y,
+                                x + w + radius + 1,
+                                y + h + 1,
+                                diameter,
+                                diameter,
+                            ),
+                            DockEdge::Left => CreateRoundRectRgn(
+                                x - radius,
+                                y,
+                                x + w + 1,
+                                y + h + 1,
+                                diameter,
+                                diameter,
+                            ),
+                            DockEdge::Top => CreateRoundRectRgn(
+                                x,
+                                y - radius,
+                                x + w + 1,
+                                y + h + 1,
+                                diameter,
+                                diameter,
+                            ),
+                        }
+                    }
+                };
                 if !region.is_null() && SetWindowRgn(hwnd.0 as _, region, 1) == 0 {
                     DeleteObject(region);
                 }
@@ -1125,7 +2356,8 @@ mod platform {
 
     pub fn appearance(_window: &WebviewWindow, _dark: bool) {}
 
-    pub fn apply(_window: &WebviewWindow, _width: f64, _height: f64) {}
+    pub fn apply(_window: &WebviewWindow, _width: f64, _height: f64, _surface: super::SurfaceMode) {
+    }
 }
 
 #[cfg(test)]
@@ -1133,8 +2365,11 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::{
-        cached_agy_quota_if_fresh, clamp_to_monitor, default_position, nudge_y_within_monitor,
-        resolve_position, MonitorWorkArea, AGY_REFRESH_DEBOUNCE,
+        cached_agy_quota_if_fresh, clamp_to_monitor, default_position, detect_dock_edge,
+        docked_frame, is_outer_edge, is_pulled_past_undock, nearest_outer_edge,
+        nudge_y_within_monitor, peeking_frame, pill_size, resolve_position, resolve_saved_dock,
+        undock_frame, DockEdge, MonitorWorkArea, WidgetDock, AGY_REFRESH_DEBOUNCE,
+        UNDOCK_THRESHOLD_PX,
     };
     use crate::app_config::AppType;
     use crate::services::subscription::{CredentialStatus, SubscriptionQuota};
@@ -1173,6 +2408,12 @@ mod tests {
                 super::quota_widget_ready,
                 super::quota_widget_layout,
                 super::quota_widget_appearance,
+                super::quota_widget_set_always_on_top,
+                super::quota_widget_set_locked,
+                super::quota_widget_dock,
+                super::quota_widget_undock,
+                super::quota_widget_peek,
+                super::quota_widget_collapse_peek,
                 super::quota_widget_reset_position,
                 quota_preview_report,
             ])
@@ -1264,12 +2505,24 @@ mod tests {
 
         // 严重越界 & Windows 最小化哨兵坐标 (-32000, -32000) 都回到默认位置
         assert_eq!(
-            resolve_position(Some((-32000, -32000)), 252.0, 100.0, &monitors, Some(left_primary)),
+            resolve_position(
+                Some((-32000, -32000)),
+                252.0,
+                100.0,
+                &monitors,
+                Some(left_primary)
+            ),
             fallback
         );
         // 右屏上方的死区空洞 (3000, 40) 不属于任何一块显示器，不再误放行
         assert_eq!(
-            resolve_position(Some((3000, 40)), 252.0, 100.0, &monitors, Some(left_primary)),
+            resolve_position(
+                Some((3000, 40)),
+                252.0,
+                100.0,
+                &monitors,
+                Some(left_primary)
+            ),
             fallback
         );
         // 负坐标副屏上的合法位置保留
@@ -1295,10 +2548,19 @@ mod tests {
     #[test]
     fn barely_visible_position_respects_dpi_scale_and_window_width() {
         // 1x 屏：右边只露出 40px -> 拉回到至少露出 96px
-        assert_eq!(clamp_to_monitor(1880, 200, 252.0, 100.0, PRIMARY_1080P), (1824, 200));
+        assert_eq!(
+            clamp_to_monitor(1880, 200, 252.0, 100.0, PRIMARY_1080P),
+            (1824, 200)
+        );
         // 顶部越界 -> 拉回工作区顶边；底部至少露出 32px
-        assert_eq!(clamp_to_monitor(100, -10, 252.0, 100.0, PRIMARY_1080P), (100, 0));
-        assert_eq!(clamp_to_monitor(100, 1020, 252.0, 100.0, PRIMARY_1080P), (100, 1000));
+        assert_eq!(
+            clamp_to_monitor(100, -10, 252.0, 100.0, PRIMARY_1080P),
+            (100, 0)
+        );
+        assert_eq!(
+            clamp_to_monitor(100, 1020, 252.0, 100.0, PRIMARY_1080P),
+            (100, 1000)
+        );
 
         // 2x 高 DPI 屏：4K 物理工作区，至少露出 96*2 = 192px，窗口物理宽 504px
         let hidpi = MonitorWorkArea {
@@ -1308,9 +2570,15 @@ mod tests {
             bottom: 2080,
             scale: 2.0,
         };
-        assert_eq!(clamp_to_monitor(3750, 200, 252.0, 100.0, hidpi), (3648, 200));
+        assert_eq!(
+            clamp_to_monitor(3750, 200, 252.0, 100.0, hidpi),
+            (3648, 200)
+        );
         // 窄窗口 180px（物理 360px）左拖极限：- (360 - 192) = -168，不会整块消失在屏外
-        assert_eq!(clamp_to_monitor(-300, 200, 180.0, 100.0, hidpi), (-168, 200));
+        assert_eq!(
+            clamp_to_monitor(-300, 200, 180.0, 100.0, hidpi),
+            (-168, 200)
+        );
     }
 
     #[test]
@@ -1373,7 +2641,10 @@ mod tests {
         let t0 = Instant::now();
 
         // 缓存为空时即使在 10 秒防抖窗口内也返回 None（触发实查）
-        assert!(cached_agy_quota_if_fresh(&cache, Some(t0), t0 + Duration::from_secs(2), false).is_none());
+        assert!(
+            cached_agy_quota_if_fresh(&cache, Some(t0), t0 + Duration::from_secs(2), false)
+                .is_none()
+        );
 
         cache.put_subscription(AppType::Agy, agy_quota);
 
@@ -1384,7 +2655,10 @@ mod tests {
         assert_eq!(hit.plan_name.as_deref(), Some("Pro"));
 
         // 强制刷新绕过缓存
-        assert!(cached_agy_quota_if_fresh(&cache, Some(t0), t0 + Duration::from_secs(1), true).is_none());
+        assert!(
+            cached_agy_quota_if_fresh(&cache, Some(t0), t0 + Duration::from_secs(1), true)
+                .is_none()
+        );
 
         // 满 10 秒后过期，绕过缓存
         assert!(
@@ -1393,5 +2667,204 @@ mod tests {
 
         // 从未刷新过（last_refresh = None）不走防抖
         assert!(cached_agy_quota_if_fresh(&cache, None, t0, false).is_none());
+    }
+
+    #[test]
+    fn outer_edge_detection_excludes_shared_multi_monitor_seam() {
+        let left_screen = PRIMARY_1080P;
+        let right_screen = MonitorWorkArea {
+            left: 1920,
+            top: 0,
+            right: 3840,
+            bottom: 1032,
+            scale: 1.0,
+        };
+        let monitors = [left_screen, right_screen];
+
+        // 左屏右侧与右屏左侧拼接，都不是外边缘，跨屏拖动不会误吸附
+        assert!(!is_outer_edge(
+            DockEdge::Right,
+            left_screen,
+            100,
+            220,
+            &monitors
+        ));
+        assert!(!is_outer_edge(
+            DockEdge::Left,
+            right_screen,
+            100,
+            220,
+            &monitors
+        ));
+        assert!(is_outer_edge(
+            DockEdge::Left,
+            left_screen,
+            100,
+            220,
+            &monitors
+        ));
+        assert!(is_outer_edge(
+            DockEdge::Right,
+            right_screen,
+            100,
+            220,
+            &monitors
+        ));
+        assert!(is_outer_edge(
+            DockEdge::Top,
+            left_screen,
+            200,
+            496,
+            &monitors
+        ));
+
+        // 把卡片推到左屏右边界（接缝处）：不触发吸附
+        assert_eq!(detect_dock_edge(1624, 200, 296.0, 120.0, &monitors), None);
+        // 推到右屏外右边缘：触发 Right 吸附
+        assert_eq!(
+            detect_dock_edge(3542, 200, 296.0, 120.0, &monitors).map(|(e, _)| e),
+            Some(DockEdge::Right)
+        );
+        // 正常角落留 16px 边距摆放：不触发吸附
+        assert_eq!(detect_dock_edge(16, 16, 296.0, 120.0, &monitors), None);
+        // 推入左屏外左边缘 <= 4px：触发 Left 吸附
+        assert_eq!(
+            detect_dock_edge(2, 200, 296.0, 120.0, &monitors).map(|(e, _)| e),
+            Some(DockEdge::Left)
+        );
+        // 推入顶部外边缘：触发 Top 吸附
+        assert_eq!(
+            detect_dock_edge(600, 3, 296.0, 120.0, &monitors).map(|(e, _)| e),
+            Some(DockEdge::Top)
+        );
+    }
+
+    #[test]
+    fn dock_peek_and_undock_frames_align_flush_and_stay_inside_work_area() {
+        // 卡片中心在 y=260 处靠右吸附：胶囊 (28x132) 应严丝合缝贴右侧并垂直居中
+        let (dock, pw, ph) = docked_frame(DockEdge::Right, 1772, 260, PRIMARY_1080P);
+        assert_eq!((pw, ph), pill_size(DockEdge::Right));
+        assert_eq!(
+            dock,
+            WidgetDock {
+                edge: DockEdge::Right,
+                x: 1920 - 28,
+                y: 260 - 66,
+            }
+        );
+
+        // 胶囊沿右侧微调 12px 不应触发脱离；拖离 40px (> 36px) 触发脱离
+        assert!(!is_pulled_past_undock(
+            1880,
+            194,
+            pw,
+            ph,
+            DockEdge::Right,
+            PRIMARY_1080P,
+            UNDOCK_THRESHOLD_PX,
+        ));
+        assert!(is_pulled_past_undock(
+            1850,
+            194,
+            pw,
+            ph,
+            DockEdge::Right,
+            PRIMARY_1080P,
+            UNDOCK_THRESHOLD_PX,
+        ));
+
+        // 单击胶囊原地预览：紧贴右侧留 6px 间距并垂直居中于胶囊
+        let peek_pos = peeking_frame(dock, 296.0, 140.0, PRIMARY_1080P);
+        assert_eq!(peek_pos, (1920 - 296 - 6, 260 - 70));
+
+        // 拖出还原为自由卡片：落点偏内时直接居中于胶囊落点（1700 + 14 - 148 = 1566）
+        let card_pos = undock_frame(
+            1700,
+            194,
+            DockEdge::Right,
+            296.0,
+            140.0,
+            &[PRIMARY_1080P],
+            Some(PRIMARY_1080P),
+        );
+        assert_eq!(card_pos, Some((1566, 190)));
+        // 落点靠右边界时夹紧在工作区内并至少留 16px 边距，避免立刻再次贴边
+        let clamped_pos = undock_frame(
+            1830,
+            194,
+            DockEdge::Right,
+            296.0,
+            140.0,
+            &[PRIMARY_1080P],
+            Some(PRIMARY_1080P),
+        );
+        assert_eq!(clamped_pos, Some((1920 - 296 - 16, 190)));
+
+        // 顶部灵动岛胶囊 (132x28) 停靠与预览
+        let (top_dock, tw, th) = docked_frame(DockEdge::Top, 960, 40, PRIMARY_1080P);
+        assert_eq!((tw, th), pill_size(DockEdge::Top));
+        assert_eq!(
+            top_dock,
+            WidgetDock {
+                edge: DockEdge::Top,
+                x: 960 - 66,
+                y: 0,
+            }
+        );
+        assert_eq!(
+            peeking_frame(top_dock, 296.0, 120.0, PRIMARY_1080P),
+            (960 - 148, 6)
+        );
+    }
+
+    #[test]
+    fn saved_dock_falls_back_cleanly_when_monitor_layout_changes() {
+        let left_screen = PRIMARY_1080P;
+        let right_screen = MonitorWorkArea {
+            left: 1920,
+            top: 0,
+            right: 3840,
+            bottom: 1032,
+            scale: 1.0,
+        };
+        // 曾经在单屏右侧停靠，后来右边新接了副屏 -> 原右侧不再是外边缘，自动退回自由悬浮
+        let saved = WidgetDock {
+            edge: DockEdge::Right,
+            x: 1892,
+            y: 220,
+        };
+        assert!(
+            resolve_saved_dock(saved, &[left_screen, right_screen], Some(left_screen)).is_none()
+        );
+
+        // 副屏被拔掉后，保存在副屏右侧的胶囊优雅退回主屏右侧同高度
+        let on_unplugged = WidgetDock {
+            edge: DockEdge::Right,
+            x: 3812,
+            y: 300,
+        };
+        let (resolved, mon) = resolve_saved_dock(on_unplugged, &[left_screen], Some(left_screen))
+            .expect("should fall back to primary right outer edge");
+        assert_eq!(mon, left_screen);
+        assert_eq!(resolved.edge, DockEdge::Right);
+        assert_eq!(resolved.x, 1920 - 28);
+
+        // 三屏居中屏左右均为内接缝时，右键「贴边收起」自动选择顶部外边缘
+        let far_left = MonitorWorkArea {
+            left: -1920,
+            top: 0,
+            right: 0,
+            bottom: 1032,
+            scale: 1.0,
+        };
+        let nearest = nearest_outer_edge(
+            800,
+            200,
+            296.0,
+            120.0,
+            &[far_left, left_screen, right_screen],
+            Some(left_screen),
+        );
+        assert_eq!(nearest.map(|(e, _)| e), Some(DockEdge::Top));
     }
 }
