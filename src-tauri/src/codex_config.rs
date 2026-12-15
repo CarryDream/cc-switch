@@ -49,16 +49,21 @@ pub(crate) const CODEX_WEB_SEARCH_DISABLED: &str = "disabled";
 /// - the model id's brand prefix (after stripping any `vendor/` path segment).
 ///
 /// Verified 2026-06-28 doc audit — reject: MiMo (hard 400), LongCat (official
-/// config ships `web_search = "disabled"`), MiniMax (tool-type enum `['function']`
-/// only), and Qwen3-Coder models (百炼 marks built-in tools unsupported for
-/// the coder series). Deliberately NOT listed by host: 火山方舟豆包, general
-/// 阿里百炼 Qwen models that support built-in web_search, and GPT-native relays.
+/// config ships `web_search = "disabled"`), and Qwen3-Coder models (百炼 marks
+/// built-in tools unsupported for the coder series).
+///
+/// 2026-12-14 re-audit removed MiniMax (`minimax.io` / `minimax.cn` /
+/// `minimaxi.com` + `minimax` prefix: its Server Tools guide documents
+/// `{"type":"web_search"}` on `/v1/responses`, #10519) and Zhipu (`bigmodel.cn`
+/// / `z.ai` + `glm` prefix: the `/api/v1` Responses spec lists server-executed
+/// `web_search`; the #6944 400 came from the Chat endpoint `/api/coding/paas/v4`,
+/// and DigitalOcean / DeepInfra / 百炼 / TokenHub serve GLM with working search).
+/// Deliberately NOT listed: Kimi, DeepSeek, 火山方舟 / BytePlus, 阿里百炼 /
+/// QwenCloud, 腾讯 TokenHub (search works once its add-on is activated), and
+/// GPT-native relays — all document hosted web_search support.
 const CODEX_WEB_SEARCH_REJECT_HOSTS: &[&str] = &[
     "xiaomimimo.com", // Xiaomi MiMo (api.xiaomimimo.com, token-plan-cn.xiaomimimo.com)
     "longcat.chat",   // Meituan LongCat (api.longcat.chat)
-    "minimax.io",     // MiniMax global (api.minimax.io)
-    "minimax.cn",     // MiniMax CN (current official endpoint)
-    "minimaxi.com",   // MiniMax CN (legacy endpoint)
     // StepFun Responses API currently supports only `function` tools:
     // platform.stepfun.com/docs/zh/api-reference/responses/responses-create
     "stepfun.com",
@@ -68,22 +73,29 @@ const CODEX_WEB_SEARCH_REJECT_HOSTS: &[&str] = &[
     // (cloud.baidu.com/doc/qianfan-docs/s/4mi400l1m). Host-exact; Qianfan's
     // Chat plans on the same domain are ProxyChat and never consult this list.
     "qianfan.baidubce.com",
-    // Conservative (unverified): iFlytek Astron Coding Plan fronts third-party
-    // models behind one Responses gateway with no documented hosted-tool
-    // support (www.xfyun.cn/doc/spark/CodingPlan.html).
+    // iFlytek Astron MaaS (Coding / Token Plan gateways on *.xf-yun.com): the
+    // MaaS Responses doc (www.xfyun.cn/doc/spark/MaaS-OpenAI-Responses.html)
+    // lists hosted tools incl. web_search as unsupported; `tools` accepts only
+    // `function`, any other type returns 400 / 20003. The doc's example host is
+    // tokens.xf-yun.com; same platform as the Coding Plan gateway.
     "xf-yun.com",
-    // Zhipu GLM CN / global (open.bigmodel.cn, api.z.ai): the native Responses
-    // gateway's tool-type enum is `function | web_search_preview |
-    // code_interpreter | mcp` (verbatim from the #6944 400 body) — Codex's
-    // `web_search` hosted tool is not in it. Matched on host labels (see
-    // `codex_url_host_matches_any`), so `xyz.ai` never collides with `z.ai`.
-    "bigmodel.cn",
-    "z.ai",
+    // China Telecom TeleAI MaaS (api-maas.teleai.com.cn): the Responses doc
+    // (updated 2026-12-04) accepts only `function` tools and lists web_search
+    // as unsupported for every MaaS model (Xing*, TeleChat3); the official Codex
+    // guide ships `web_search = "disabled"`. Vendor report (2026-12-14):
+    // Xing4.1-Preview returns 400 `InternalError.Algo.InvalidParameter`. Host,
+    // not a `xing` prefix, so TeleChat3 is covered too.
+    "teleai.com.cn",
+    // Conservative (no 400 observed): Ollama Cloud (ollama.com/v1) does not
+    // support built-in web search per its OpenAI-compatibility doc; its preset
+    // default glm-5.3 used to be caught by the since-removed `glm` prefix.
+    // Host-exact label match, so local Ollama on localhost is untouched.
+    "ollama.com",
 ];
 
 /// Brand prefixes of models whose native gateways reject `web_search`, matched
 /// against the model id's last `/`-segment so aggregator ids like
-/// `MiniMaxAI/MiniMax-M3` are caught. Exact brand names (not a fuzzy heuristic),
+/// `XiaomiMiMo/MiMo-V2.5` are caught. Exact brand names (not a fuzzy heuristic),
 /// so a supporting gateway is never wrongly matched.
 ///
 /// `gemini`: Google ships no native `/responses` endpoint, so a Gemini model on a
@@ -93,7 +105,7 @@ const CODEX_WEB_SEARCH_REJECT_HOSTS: &[&str] = &[
 /// requires a native upstream" #10173). Gemini over Chat Completions (the
 /// official preset) is ProxyChat and never consults this list.
 const CODEX_WEB_SEARCH_REJECT_MODEL_PREFIXES: &[&str] =
-    &["mimo", "longcat", "minimax", "qwen3-coder", "glm", "gemini"];
+    &["mimo", "longcat", "qwen3-coder", "gemini"];
 
 /// The URL without its `scheme://`, or the whole input when it has none. Only a
 /// real scheme (a letter, then letters, digits, `+`, `-`, `.`) counts, so a
@@ -1377,7 +1389,18 @@ fn codex_catalog_input_modalities(
         ImageInputCapability::Unsupported => &["text"][..],
         ImageInputCapability::Supported | ImageInputCapability::Unknown => &["text", "image"][..],
     };
-    modalities.iter().map(|item| (*item).to_string()).collect()
+    let mut modalities: Vec<String> = modalities.iter().map(|item| (*item).to_string()).collect();
+    // 音频只认声明，不推断：没声明时 Codex 把音频附件当路径发成文字，请求照常成功；
+    // 声明了它才发 `input_audio`，接不了音频的上游会直接拒收。
+    let declares_audio = declared_modalities.is_some_and(|items| {
+        items
+            .iter()
+            .any(|item| item.trim().eq_ignore_ascii_case("audio"))
+    });
+    if declares_audio {
+        modalities.push("audio".to_string());
+    }
+    modalities
 }
 
 /// Canonical reasoning effort levels Codex understands, with the same
@@ -1781,12 +1804,98 @@ const CODEX_DESKTOP_CLI_LINUX: &[&str] = &["usr/lib/chatgpt/resources/codex"];
 /// 新结构的 bundle 里，自带 CLI 的包描述（`version` 字段就是它的版本）。旧结构没有。
 const CODEX_DESKTOP_CLI_PACKAGE_IN_BUNDLE: &str = "Contents/Resources/codex-cli/codex-package.json";
 
-/// 桌面版自带的 Codex CLI 的版本，读文件、不跑子进程：
+#[derive(serde::Serialize)]
+pub(crate) struct CodexDesktopInstallation {
+    pub(crate) path: PathBuf,
+    pub(crate) version: Option<String>,
+    pub(crate) bundled_cli_version: Option<String>,
+}
+
+#[cfg(target_os = "macos")]
+fn codex_macos_bundle_installation(bundle: &Path) -> Option<CodexDesktopInstallation> {
+    #[derive(serde::Deserialize)]
+    struct BundleInfo {
+        #[serde(rename = "CFBundleIdentifier")]
+        id: String,
+        #[serde(rename = "CFBundleShortVersionString")]
+        version: Option<String>,
+    }
+
+    let info: BundleInfo = plist::from_file(bundle.join("Contents/Info.plist")).ok()?;
+    if info.id != "com.openai.codex"
+        || !CODEX_DESKTOP_CLI_IN_BUNDLE
+            .iter()
+            .any(|layout| bundle.join(layout).is_file())
+    {
+        return None;
+    }
+
+    Some(CodexDesktopInstallation {
+        path: bundle.to_owned(),
+        version: info.version,
+        bundled_cli_version: codex_bundled_cli_version(bundle),
+    })
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn codex_macos_desktop_installation() -> Option<CodexDesktopInstallation> {
+    codex_macos_desktop_candidates().next()
+}
+
+#[cfg(target_os = "macos")]
+fn codex_macos_desktop_candidates() -> impl Iterator<Item = CodexDesktopInstallation> {
+    let system_apps = PathBuf::from("/Applications");
+    let user_apps = dirs::home_dir().map(|home| home.join("Applications"));
+    CODEX_DESKTOP_APP_BUNDLES
+        .iter()
+        .flat_map(move |name| {
+            [
+                Some(system_apps.join(name)),
+                user_apps.as_ref().map(|root| root.join(name)),
+            ]
+            .into_iter()
+            .flatten()
+        })
+        .filter_map(|path| codex_macos_bundle_installation(&path))
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn codex_macos_official_installation() -> Option<CodexDesktopInstallation> {
+    codex_macos_desktop_candidates().find(|install| {
+        crate::config::macos_has_developer_signature(
+            &install.path,
+            "com.openai.codex",
+            "2DC432GLL2",
+        )
+    })
+}
+
+/// Keep the launcher within the verified desktop bundle.
+#[cfg(target_os = "macos")]
+pub(crate) fn codex_macos_official_bundled_cli() -> Option<PathBuf> {
+    let desktop = codex_macos_official_installation()?;
+    let bundle = fs::canonicalize(desktop.path).ok()?;
+    CODEX_DESKTOP_CLI_IN_BUNDLE.iter().find_map(|layout| {
+        let launcher = bundle.join(layout);
+        let real = fs::canonicalize(&launcher).ok()?;
+        (real.starts_with(&bundle) && real.is_file()).then_some(launcher)
+    })
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn codex_macos_desktop_for_cli(path: &Path) -> Option<CodexDesktopInstallation> {
+    path.ancestors()
+        .filter(|ancestor| ancestor.extension().is_some_and(|ext| ext == "app"))
+        .find_map(codex_macos_bundle_installation)
+}
+
+/// 桌面版自带的 Codex CLI 的版本：
 ///
-/// - macOS：ChatGPT.app / Codex.app 里 `codex-cli/codex-package.json` 的 `version`；
+/// - macOS：ChatGPT.app / Codex.app 里 `codex-cli/codex-package.json` 的 `version`（读文件）；
 /// - Windows：`%LOCALAPPDATA%\OpenAI\Codex\bin` 下装着 `codex.exe` 的版本目录名（微软商店
 ///   MSIX 包的 `app\resources` 里没有类似 `codex-package.json` 的 CLI 版本文件，这里保持
-///   不拉起子进程）。
+///   不拉起子进程）；
+/// - Linux：ChatGPT `.deb` 包随附的 CLI 装着时跑一次它的 `--version`（#10554）。
 ///
 /// 桌面版自动更新后、用它建新对话之前，Codex 线程里记的还都是旧版本，而只装桌面版的人 PATH
 /// 上又没有 `codex`：不看这里就一直按旧版本拉官方模型列表。版本号认不认得由调用方判断。
@@ -1794,18 +1903,17 @@ pub(crate) fn codex_desktop_cli_versions() -> Vec<String> {
     codex_desktop_cli_versions_in(&get_home_dir())
 }
 
+fn codex_bundled_cli_version(bundle: &Path) -> Option<String> {
+    let bytes = fs::read(bundle.join(CODEX_DESKTOP_CLI_PACKAGE_IN_BUNDLE)).ok()?;
+    let package: Value = serde_json::from_slice(&bytes).ok()?;
+    package.get("version")?.as_str().map(str::to_owned)
+}
+
 fn codex_desktop_cli_versions_in(home: &Path) -> Vec<String> {
     let mut versions = Vec::new();
     for bundle in CODEX_DESKTOP_APP_BUNDLES {
         for applications in [PathBuf::from("/Applications"), home.join("Applications")] {
-            let package = applications
-                .join(bundle)
-                .join(CODEX_DESKTOP_CLI_PACKAGE_IN_BUNDLE);
-            let version = fs::read(&package)
-                .ok()
-                .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-                .and_then(|package| package.get("version")?.as_str().map(str::to_string));
-            versions.extend(version);
+            versions.extend(codex_bundled_cli_version(&applications.join(bundle)));
         }
     }
 
@@ -1822,7 +1930,31 @@ fn codex_desktop_cli_versions_in(home: &Path) -> Vec<String> {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    versions.extend(linux_desktop_codex_cli_versions(Path::new("/")));
+
     versions
+}
+
+/// `root` 下 Linux 桌面版自带的 Codex CLI 报的版本（装着、`--version` 跑得通的才算）。
+/// `root` 只为测试可换（测试用 shell 脚本冒充，只在 Unix 上跑）。
+#[cfg(any(target_os = "linux", all(test, unix)))]
+fn linux_desktop_codex_cli_versions(root: &Path) -> Vec<String> {
+    let mut candidates = Vec::new();
+    push_linux_desktop_codex_cli_candidates(&mut candidates, &mut HashSet::new(), root);
+    candidates
+        .into_iter()
+        .filter_map(|candidate| {
+            let output = codex_cli_command(&candidate, &["--version"], None)
+                .output()
+                .ok()?;
+            output
+                .status
+                .success()
+                .then(|| parse_codex_cli_version(&String::from_utf8_lossy(&output.stdout)))
+                .flatten()
+        })
+        .collect()
 }
 
 /// `versions_dir` 下装着 `exe` 的子目录名（桌面版按版本号建目录）。
@@ -2155,12 +2287,14 @@ fn codex_cli_candidates() -> Vec<PathBuf> {
     candidates
 }
 
-/// 桌面版自带的 Codex CLI 里先用的那个（macOS 新 bundle 优先，Windows 取最新的版本目录），
-/// 没装桌面版时为 `None`。给找不到独立 CLI 时的运行时命令兜底（#9850）。
+/// 桌面版自带的 Codex CLI 里先用的那个（macOS 新 bundle 优先，Windows 取最新的版本目录，
+/// Linux 取 ChatGPT `.deb` 包随附的 CLI），没装桌面版时为 `None`。给找不到独立 CLI 时的运行时命令兜底（#9850）。
+#[cfg(any(target_os = "windows", target_os = "linux"))]
 pub(crate) fn codex_desktop_cli() -> Option<PathBuf> {
     codex_desktop_cli_in(&get_home_dir())
 }
 
+#[cfg(any(target_os = "windows", target_os = "linux", test))]
 fn codex_desktop_cli_in(home: &Path) -> Option<PathBuf> {
     let mut candidates = Vec::new();
     push_desktop_codex_cli_candidates(&mut candidates, &mut HashSet::new(), home);
