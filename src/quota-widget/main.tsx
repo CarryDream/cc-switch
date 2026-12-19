@@ -6,6 +6,7 @@ import {
   reportFrontendError,
 } from "@/lib/frontendLogger";
 import { QuotaWidget } from "./QuotaWidget";
+import { QuotaWidgetTip } from "./QuotaWidgetTip";
 
 installGlobalErrorHandlers();
 
@@ -51,12 +52,21 @@ class WidgetErrorBoundary extends React.Component<
   }
 }
 
+const isTipWindow = window.location.hash === "#tip";
+if (isTipWindow) {
+  document.documentElement.dataset.window = "tip";
+}
+
 // 悬浮窗不加载主界面的 i18n、Tailwind 和 react-query：文案由后端经 `quota_widget_ready`
-// 与变更事件下发，数据与托盘面板同源。
+// 与变更事件下发，数据与托盘面板同源。`#tip` 复用同一入口渲染独立穿透式 Tip 窗口。
 ReactDOM.createRoot(document.getElementById("root")!).render(
   <React.StrictMode>
-    <WidgetErrorBoundary>
-      <QuotaWidget />
-    </WidgetErrorBoundary>
+    {isTipWindow ? (
+      <QuotaWidgetTip />
+    ) : (
+      <WidgetErrorBoundary>
+        <QuotaWidget />
+      </WidgetErrorBoundary>
+    )}
   </React.StrictMode>,
 );

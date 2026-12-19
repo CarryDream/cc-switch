@@ -9,6 +9,13 @@ import type {
   PanelTexts,
   TrayPanelState,
 } from "@/tray-panel/api";
+import type {
+  TipAnchor,
+  TipPlacement,
+  TipRenderPacket,
+  WidgetTipPayload,
+  WidgetTodayUsage,
+} from "./tipTypes";
 
 export type {
   PanelApp,
@@ -18,8 +25,19 @@ export type {
   PanelQuotaLine,
   PanelRow,
   PanelTexts,
+  TipAnchor,
+  TipPlacement,
+  TipRenderPacket,
   TrayPanelState,
+  WidgetTipPayload,
+  WidgetTodayUsage,
 };
+export type {
+  TipOverviewRow,
+  TipTierLine,
+  TipTodayBlock,
+  TipTone,
+} from "./tipTypes";
 
 /** 后端状态（切换供应商、刷新额度、切换语言等）更新后推给悬浮窗的事件。 */
 export const WIDGET_CHANGED_EVENT = "quota-widget-changed";
@@ -29,6 +47,12 @@ export const WIDGET_VISIBILITY_EVENT = "quota-widget-visibility";
 export const WIDGET_DOCK_HINT_EVENT = "quota-widget-dock-hint";
 /** 悬浮窗形态（自由悬浮 / 贴边胶囊 / 贴边预览）切换后后端推送的状态同步事件。 */
 export const WIDGET_MODE_CHANGED_EVENT = "quota-widget-mode-changed";
+/** 独立自定义 Tip 窗口接收最新展示数据的事件。 */
+export const WIDGET_TIP_DATA_EVENT = "quota-widget-tip-data";
+/** 后端兜底隐藏自定义 Tip 时推送给主悬浮窗的同步事件。 */
+export const WIDGET_TIP_HIDDEN_EVENT = "quota-widget-tip-hidden";
+/** 后端写入新使用日志后全局广播的防抖刷新事件。 */
+export const USAGE_LOG_RECORDED_EVENT = "usage-log-recorded";
 
 export type DockEdge = "left" | "right" | "top";
 export type WidgetMode = "floating" | "docked" | "peeking";
@@ -99,6 +123,9 @@ export interface WidgetReady extends WidgetGlass {
   dock?: WidgetDock | null;
 }
 
+/** 前端发往后端的 Tip 显隐请求单调递增序号，防止异步 `tipShow` 与同步 `tipHide` 乱序竞态。 */
+let tipClientSeq = 0;
+
 export const quotaWidgetApi = {
   /** 与托盘面板同一份数据 */
   state: () => invoke<TrayPanelState>("tray_panel_state"),
@@ -152,4 +179,29 @@ export const quotaWidgetApi = {
   /** Antigravity 当前登录号的额度（支持 10s 缓存去抖，手动刷新传 force=true） */
   agyQuota: (force = false) =>
     invoke<AgyAccountQuota>("quota_widget_agy_quota", { force }),
+  /** 当天总用量汇总（本地零点至今，与主界面/托盘统计同源） */
+  todayUsage: () => invoke<WidgetTodayUsage>("quota_widget_today_usage"),
+  /** 请求显示或更新独立穿透式自定义 Tip 窗口 */
+  tipShow: (
+    payload: WidgetTipPayload,
+    anchor?: TipAnchor | null,
+    placement: TipPlacement = "auto",
+  ) =>
+    invoke<void>("quota_widget_tip_show", {
+      payload,
+      anchor: anchor ?? null,
+      placement,
+      clientSeq: ++tipClientSeq,
+    }),
+  /** 隐藏独立自定义 Tip 窗口 */
+  tipHide: () =>
+    invoke<void>("quota_widget_tip_hide", {
+      clientSeq: ++tipClientSeq,
+    }),
+  /** 自定义 Tip 窗口冷启动首帧拉取数据包 */
+  tipBootstrap: () =>
+    invoke<TipRenderPacket | null>("quota_widget_tip_bootstrap"),
+  /** 自定义 Tip 窗口回报真实尺寸并无焦点定位显现 */
+  tipLayout: (seq: number, width: number, height: number) =>
+    invoke<void>("quota_widget_tip_layout", { seq, width, height }),
 };

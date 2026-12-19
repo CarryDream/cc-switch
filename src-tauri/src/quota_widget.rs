@@ -35,15 +35,29 @@ const MIN_WIDTH: f64 = 220.0;
 const MAX_WIDTH: f64 = 480.0;
 const MIN_HEIGHT: f64 = 32.0;
 const MAX_HEIGHT: f64 = 380.0;
-const DEFAULT_WIDTH: f64 = 296.0;
+const DEFAULT_WIDTH: f64 = 268.0;
 const DEFAULT_HEIGHT: f64 = 84.0;
 const DEFAULT_MARGIN: f64 = 16.0;
 
-/// 贴边微胶囊尺寸（逻辑像素）：左右 `28×132` 竖排半椭圆胶囊与顶部 `132×28` 横向灵动岛胶囊互为 90° 镜像。
-const PILL_SIDE_WIDTH: f64 = 28.0;
-const PILL_SIDE_HEIGHT: f64 = 132.0;
-const PILL_TOP_WIDTH: f64 = 132.0;
-const PILL_TOP_HEIGHT: f64 = 28.0;
+/// 贴边微胶囊尺寸（逻辑像素）：左右 `20×108` 竖排半椭圆胶囊与顶部 `108×20` 横向灵动岛胶囊互为 90° 镜像。
+const PILL_SIDE_WIDTH: f64 = 20.0;
+const PILL_SIDE_HEIGHT: f64 = 108.0;
+const PILL_TOP_WIDTH: f64 = 108.0;
+const PILL_TOP_HEIGHT: f64 = 20.0;
+/// 悬浮窗自定义悬停 Tip 窗口的 label（无焦点、鼠标穿透，复用 `quota-widget.html#tip`）。
+pub const WIDGET_TIP_LABEL: &str = "quota-widget-tip";
+/// 向自定义 Tip 窗口推送最新内容的事件。
+const TIP_DATA_EVENT: &str = "quota-widget-tip-data";
+/// 后端兜底自动隐藏自定义 Tip 时通知主悬浮窗同步重置悬停与打开状态。
+const TIP_HIDDEN_EVENT: &str = "quota-widget-tip-hidden";
+const TIP_MIN_WIDTH: f64 = 96.0;
+const TIP_MAX_WIDTH: f64 = 320.0;
+const TIP_MIN_HEIGHT: f64 = 28.0;
+const TIP_MAX_HEIGHT: f64 = 420.0;
+/// Tip 外壳已自带 4px 透明阴影留白，这里补 2px 让视觉间距保持 6px。
+const TIP_GAP_PX: f64 = 2.0;
+const TIP_MARGIN_PX: f64 = 4.0;
+const TIP_CURSOR_POLL: Duration = Duration::from_millis(120);
 /// 贴边预览卡片离屏幕边缘的呼吸间距（逻辑像素）。
 const PEEK_EDGE_GAP: f64 = 6.0;
 /// 拖动触发吸附的边缘距离阈值（逻辑像素；远小于默认边距 16px，避免角落正常摆放误吸）。
@@ -197,11 +211,200 @@ static SUBCLASS_APP: Mutex<Option<AppHandle>> = Mutex::new(None);
 static CHANGED_STATE: Mutex<(Option<Instant>, bool)> = Mutex::new((None, false));
 /// 上次向 Antigravity 实查额度的时间（非强制请求在 10 秒内直接复用 `UsageCache`）。
 static LAST_AGY_REFRESH: Mutex<Option<Instant>> = Mutex::new(None);
+/// 独立悬停 Tip 窗口的运行时状态。
+static TIP_STATE: Mutex<TipRuntimeState> = Mutex::new(TipRuntimeState::initial());
+/// 串行化悬浮窗冷启动创建，避免设置页与托盘并发创建同一窗口 label。
+static WIDGET_CREATE_LOCK: Mutex<()> = Mutex::new(());
+/// 串行化自定义 Tip 窗口冷启动创建，避免 `async quota_widget_tip_show` 并发建窗撞 label。
+static TIP_CREATE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// 当天总用量汇总（复用 `Database::get_usage_summary`，与主界面统计页、托盘用量 Tab 同源）。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WidgetTodayUsage {
+    pub real_total_tokens: u64,
+    pub total_requests: u64,
+    pub total_cost: String,
+    pub total_input_tokens: u64,
+    pub total_output_tokens: u64,
+    pub total_cache_read_tokens: u64,
+    pub total_cache_creation_tokens: u64,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TipAnchor {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TipPlacement {
+    Auto,
+    Below,
+    Left,
+    Right,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TipRenderPacket {
+    pub seq: u64,
+    pub payload: serde_json::Value,
+}
+
+#[derive(Debug, Clone)]
+struct TipRuntimeState {
+    seq: u64,
+    last_client_seq: u64,
+    visible: bool,
+    packet: Option<TipRenderPacket>,
+    anchor_phys: Option<(i32, i32, i32, i32)>,
+    placement: TipPlacement,
+    dock_edge: Option<DockEdge>,
+    watcher_active: bool,
+}
+
+impl TipRuntimeState {
+    const fn initial() -> Self {
+        Self {
+            seq: 0,
+            last_client_seq: 0,
+            visible: false,
+            packet: None,
+            anchor_phys: None,
+            placement: TipPlacement::Auto,
+            dock_edge: None,
+            watcher_active: false,
+        }
+    }
+
+    /// 登记一次前端 Tip 展示请求；若乱序晚于更新的显示/隐藏请求则直接丢弃。
+    fn apply_show_request(
+        &mut self,
+        client_seq: Option<u64>,
+        payload: serde_json::Value,
+        anchor_phys: (i32, i32, i32, i32),
+        placement: TipPlacement,
+        dock_edge: Option<DockEdge>,
+    ) -> Option<TipRenderPacket> {
+        if let Some(cs) = client_seq {
+            if cs <= self.last_client_seq {
+                return None;
+            }
+            self.last_client_seq = cs;
+        }
+        self.seq = self.seq.wrapping_add(1);
+        let packet = TipRenderPacket {
+            seq: self.seq,
+            payload,
+        };
+        self.visible = true;
+        self.packet = Some(packet.clone());
+        self.anchor_phys = Some(anchor_phys);
+        self.placement = placement;
+        self.dock_edge = dock_edge;
+        Some(packet)
+    }
+
+    /// 登记一次隐藏请求；前端乱序旧隐藏请求不覆盖更新的显示请求，后端主动隐藏始终生效。
+    fn apply_hide_request(&mut self, client_seq: Option<u64>) -> bool {
+        if let Some(cs) = client_seq {
+            if cs < self.last_client_seq {
+                return false;
+            }
+            self.last_client_seq = cs;
+        }
+        self.seq = self.seq.wrapping_add(1);
+        self.visible = false;
+        self.packet = None;
+        self.anchor_phys = None;
+        true
+    }
+}
 
 // ─── 窗口 ────────────────────────────────────────────────────────────────────
 
 fn widget_window(app: &AppHandle) -> Option<WebviewWindow> {
     app.get_webview_window(WIDGET_LABEL)
+}
+
+fn tip_window(app: &AppHandle) -> Option<WebviewWindow> {
+    app.get_webview_window(WIDGET_TIP_LABEL)
+}
+
+fn create_tip_window(app: &AppHandle) -> tauri::Result<WebviewWindow> {
+    let window = WebviewWindowBuilder::new(
+        app,
+        WIDGET_TIP_LABEL,
+        WebviewUrl::App("quota-widget.html#tip".into()),
+    )
+    .title("")
+    .inner_size(228.0, 100.0)
+    .resizable(false)
+    .maximizable(false)
+    .minimizable(false)
+    .decorations(false)
+    .transparent(!cfg!(target_os = "linux"))
+    .background_color(tauri::window::Color(0, 0, 0, 0))
+    .shadow(false)
+    .always_on_top(true)
+    .skip_taskbar(true)
+    .visible_on_all_workspaces(true)
+    .visible(false)
+    .focused(false)
+    .focusable(false)
+    .build()?;
+    let _ = window.set_ignore_cursor_events(true);
+    platform::init_tip(&window);
+
+    let handle = window.clone();
+    window.on_window_event(move |event| {
+        if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+            api.prevent_close();
+            hide_tip_window(handle.app_handle());
+        }
+    });
+    Ok(window)
+}
+
+async fn ensure_tip_window_async(app: &AppHandle) -> Option<WebviewWindow> {
+    if let Some(window) = tip_window(app) {
+        return Some(window);
+    }
+    let _guard = TIP_CREATE_LOCK.lock().await;
+    if let Some(window) = tip_window(app) {
+        return Some(window);
+    }
+    let handle = app.clone();
+    match tauri::async_runtime::spawn_blocking(move || create_tip_window(&handle)).await {
+        Ok(Ok(window)) => Some(window),
+        Ok(Err(e)) => {
+            log::error!("[QuotaWidget] 创建自定义 Tip 窗口失败: {e}");
+            None
+        }
+        Err(e) => {
+            log::error!("[QuotaWidget] 自定义 Tip 窗口创建任务异常: {e}");
+            None
+        }
+    }
+}
+
+fn hide_tip_window_with_seq(app: &AppHandle, client_seq: Option<u64>) {
+    let should_hide = TIP_STATE.lock_recover().apply_hide_request(client_seq);
+    if !should_hide {
+        return;
+    }
+    if let Some(tip) = tip_window(app) {
+        platform::hide_tip(&tip);
+    }
+}
+
+pub(crate) fn hide_tip_window(app: &AppHandle) {
+    hide_tip_window_with_seq(app, None);
 }
 
 #[derive(Debug, Clone, Copy, Serialize)]
@@ -364,6 +567,10 @@ fn ensure_window(app: &AppHandle) -> Option<WebviewWindow> {
     if let Some(window) = widget_window(app) {
         return Some(window);
     }
+    let _guard = WIDGET_CREATE_LOCK.lock_recover();
+    if let Some(window) = widget_window(app) {
+        return Some(window);
+    }
     match create_window(app) {
         Ok(window) => Some(window),
         Err(e) => {
@@ -376,6 +583,7 @@ fn ensure_window(app: &AppHandle) -> Option<WebviewWindow> {
 fn hide_window(window: &WebviewWindow) {
     REVEAL_SEQ.fetch_add(1, Ordering::AcqRel);
     PENDING_REVEAL.store(false, Ordering::Release);
+    hide_tip_window(window.app_handle());
     emit_visibility(window, false);
     let _ = window.hide();
     release_if_lightweight(window.app_handle());
@@ -557,6 +765,18 @@ pub fn release_if_lightweight(app: &AppHandle) {
                 || window.is_visible().unwrap_or(false)
             {
                 return;
+            }
+            if let Some(tip) = tip_window(&handle) {
+                {
+                    let mut state = TIP_STATE.lock_recover();
+                    state.seq = state.seq.wrapping_add(1);
+                    state.visible = false;
+                    state.packet = None;
+                    state.anchor_phys = None;
+                }
+                if let Err(e) = tip.destroy() {
+                    log::warn!("[QuotaWidget] 轻量模式下销毁 Tip 窗口失败: {e}");
+                }
             }
             if let Err(e) = window.destroy() {
                 log::warn!("[QuotaWidget] 轻量模式下销毁悬浮窗失败: {e}");
@@ -1013,6 +1233,159 @@ fn apply_frame(
     }
 }
 
+/// 选出包含指定物理矩形（`[left, top, right, bottom)`）的显示器。
+fn monitor_for_phys_rect(
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+    monitors: &[MonitorWorkArea],
+) -> Option<MonitorWorkArea> {
+    let cx = left.saturating_add(right.saturating_sub(left) / 2);
+    let cy = top.saturating_add(bottom.saturating_sub(top) / 2);
+    if let Some(&m) = monitors
+        .iter()
+        .find(|m| cx >= m.left && cx < m.right && cy >= m.top && cy < m.bottom)
+    {
+        return Some(m);
+    }
+    let mut best: Option<(MonitorWorkArea, i64)> = None;
+    for &m in monitors {
+        let overlap_w = right.min(m.right) - left.max(m.left);
+        let overlap_h = bottom.min(m.bottom) - top.max(m.top);
+        if overlap_w > 0 && overlap_h > 0 {
+            let area = (overlap_w as i64) * (overlap_h as i64);
+            if best.is_none_or(|(_, best_area)| area > best_area) {
+                best = Some((m, area));
+            }
+        }
+    }
+    best.map(|(m, _)| m)
+}
+
+/// 计算自定义 Tip 窗口的物理像素左上角坐标（保持在所在显示器工作区内且自动翻转避障）。
+fn tip_frame(
+    anchor: (i32, i32, i32, i32),
+    placement: TipPlacement,
+    dock_edge: Option<DockEdge>,
+    tip_w: f64,
+    tip_h: f64,
+    m: MonitorWorkArea,
+) -> (i32, i32) {
+    let clamped_w = tip_w.clamp(TIP_MIN_WIDTH, TIP_MAX_WIDTH);
+    let clamped_h = tip_h.clamp(TIP_MIN_HEIGHT, TIP_MAX_HEIGHT);
+    let w = (clamped_w * m.scale).round().max(1.0) as i32;
+    let h = (clamped_h * m.scale).round().max(1.0) as i32;
+    let gap = (TIP_GAP_PX * m.scale).round() as i32;
+    let margin = (TIP_MARGIN_PX * m.scale).round() as i32;
+
+    let min_x = m.left + margin;
+    let max_x = (m.right - w - margin).max(min_x);
+    let min_y = m.top + margin;
+    let max_y = (m.bottom - h - margin).max(min_y);
+
+    let anchor_cx = anchor
+        .0
+        .saturating_add(anchor.2.saturating_sub(anchor.0) / 2);
+    let anchor_cy = anchor
+        .1
+        .saturating_add(anchor.3.saturating_sub(anchor.1) / 2);
+
+    let effective = match placement {
+        TipPlacement::Auto => match dock_edge {
+            Some(DockEdge::Top) => TipPlacement::Below,
+            Some(DockEdge::Right) => TipPlacement::Left,
+            Some(DockEdge::Left) => TipPlacement::Right,
+            None => {
+                let space_left = anchor.0 - m.left - margin;
+                let space_right = m.right - anchor.2 - margin;
+                let mid_x = m.left.saturating_add(m.right.saturating_sub(m.left) / 2);
+                if anchor_cx >= mid_x && space_left >= w + gap {
+                    TipPlacement::Left
+                } else if space_right >= w + gap {
+                    TipPlacement::Right
+                } else if space_left >= w + gap {
+                    TipPlacement::Left
+                } else {
+                    TipPlacement::Below
+                }
+            }
+        },
+        explicit => explicit,
+    };
+
+    match effective {
+        TipPlacement::Left => (
+            (anchor.0 - gap - w).clamp(min_x, max_x),
+            (anchor_cy - h / 2).clamp(min_y, max_y),
+        ),
+        TipPlacement::Right => (
+            (anchor.2 + gap).clamp(min_x, max_x),
+            (anchor_cy - h / 2).clamp(min_y, max_y),
+        ),
+        TipPlacement::Below | TipPlacement::Auto => {
+            let x = (anchor_cx - w / 2).clamp(min_x, max_x);
+            let y = if anchor.3 + gap + h <= m.bottom - margin {
+                anchor.3 + gap
+            } else if anchor.1 - gap - h >= m.top + margin {
+                anchor.1 - gap - h
+            } else {
+                (anchor.3 + gap).clamp(min_y, max_y)
+            };
+            (x, y)
+        }
+    }
+}
+
+/// 检查当前光标是否仍在主悬浮窗及其 8px 宽容边界内；系统无法提供光标坐标时返回 `None`。
+fn cursor_is_near_widget(app: &AppHandle, widget: &WebviewWindow) -> Option<bool> {
+    let cursor = app.cursor_position().ok()?;
+    let pos = widget.outer_position().ok()?;
+    let size = widget.outer_size().ok()?;
+    let scale = widget.scale_factor().unwrap_or(1.0).max(0.5);
+    let pad = 8.0 * scale;
+    let left = pos.x as f64 - pad;
+    let top = pos.y as f64 - pad;
+    let right = pos.x as f64 + size.width as f64 + pad;
+    let bottom = pos.y as f64 + size.height as f64 + pad;
+    Some(cursor.x >= left && cursor.x <= right && cursor.y >= top && cursor.y <= bottom)
+}
+
+/// 光标移出主悬浮窗保护定时器：兜底处理 WebView2 偶发丢失 `mouseleave` 导致 Tip 常驻。
+fn spawn_tip_cursor_watcher(app: &AppHandle) {
+    {
+        let mut state = TIP_STATE.lock_recover();
+        if state.watcher_active || !state.visible {
+            return;
+        }
+        state.watcher_active = true;
+    }
+    let handle = app.clone();
+    tauri::async_runtime::spawn(async move {
+        loop {
+            tokio::time::sleep(TIP_CURSOR_POLL).await;
+            if !TIP_STATE.lock_recover().visible {
+                break;
+            }
+            let Some(widget) = widget_window(&handle) else {
+                hide_tip_window(&handle);
+                break;
+            };
+            if !widget.is_visible().unwrap_or(false) || DRAG_SESSION.lock_recover().active {
+                hide_tip_window(&handle);
+                let _ = handle.emit_to(WIDGET_LABEL, TIP_HIDDEN_EVENT, ());
+                break;
+            }
+            if cursor_is_near_widget(&handle, &widget) == Some(false) {
+                hide_tip_window(&handle);
+                let _ = handle.emit_to(WIDGET_LABEL, TIP_HIDDEN_EVENT, ());
+                break;
+            }
+        }
+        TIP_STATE.lock_recover().watcher_active = false;
+    });
+}
+
 // ─── 拖动与边缘吸附状态机 ────────────────────────────────────────────────────
 
 fn update_dock_hint(window: &WebviewWindow, hint: WidgetDockHint) {
@@ -1025,6 +1398,7 @@ fn update_dock_hint(window: &WebviewWindow, hint: WidgetDockHint) {
 }
 
 fn begin_user_drag(app: &AppHandle) {
+    hide_tip_window(app);
     if POSITION_LOCKED.load(Ordering::Acquire) {
         return;
     }
@@ -1160,6 +1534,7 @@ fn transition_to_docked(
     center_y: i32,
     monitor: MonitorWorkArea,
 ) {
+    hide_tip_window(window.app_handle());
     let (dock, pw, ph) = docked_frame(edge, center_x, center_y, monitor);
     {
         let mut state = RUNTIME_STATE.lock_recover();
@@ -1186,6 +1561,7 @@ fn transition_to_docked(
 }
 
 fn transition_to_floating(window: &WebviewWindow, pos: (i32, i32), card_w: f64, card_h: f64) {
+    hide_tip_window(window.app_handle());
     let (cw, ch) = clamp_card_size(card_w, card_h);
     {
         let mut state = RUNTIME_STATE.lock_recover();
@@ -1598,6 +1974,7 @@ pub fn quota_widget_undock(app: AppHandle) {
 /// 单击贴边胶囊：在边缘原地展开完整卡片预览，并获取焦点以便失焦时自动缩回。
 #[tauri::command]
 pub fn quota_widget_peek(app: AppHandle) {
+    hide_tip_window(&app);
     let Some(window) = widget_window(&app) else {
         return;
     };
@@ -1639,6 +2016,7 @@ pub fn quota_widget_peek(app: AppHandle) {
 /// 贴边预览失焦 / 按 Esc / 点击收起：折回原贴边胶囊（拖动中与展开瞬间宽限期内忽略）。
 #[tauri::command]
 pub fn quota_widget_collapse_peek(app: AppHandle, force: Option<bool>) {
+    hide_tip_window(&app);
     if DRAG_SESSION.lock_recover().active {
         return;
     }
@@ -1686,6 +2064,7 @@ pub fn quota_widget_collapse_peek(app: AppHandle, force: Option<bool>) {
 /// 将悬浮窗移回主屏右上角默认工作区并按当前尺寸套用布局（若处于贴边态会同步还原为自由悬浮）。
 #[tauri::command]
 pub fn quota_widget_reset_position(app: AppHandle, width: f64, height: f64) {
+    hide_tip_window(&app);
     let Some(window) = widget_window(&app) else {
         return;
     };
@@ -1734,14 +2113,19 @@ pub async fn quota_widget_show_main(app: AppHandle) {
 
 /// 悬浮窗右键菜单隐藏自己并同步托盘开关状态。
 #[tauri::command]
-pub fn quota_widget_hide(app: AppHandle) {
-    set_enabled(&app, false);
+pub async fn quota_widget_hide(app: AppHandle) {
+    let _ = tauri::async_runtime::spawn_blocking(move || set_enabled(&app, false)).await;
 }
 
 /// 主设置页切换用量悬浮窗开关：持久化设置、显示/隐藏窗口并同步托盘菜单。
+///
+/// 必须是 async 命令：首次开启（或轻量模式销毁后重开）悬浮窗会调用
+/// `WebviewWindowBuilder::build()`，Windows 上在同步命令里建窗会触发 WebView2 主线程死锁。
 #[tauri::command]
-pub fn quota_widget_set_enabled(app: AppHandle, enabled: bool) -> Result<(), String> {
-    try_set_enabled(&app, enabled)
+pub async fn quota_widget_set_enabled(app: AppHandle, enabled: bool) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || try_set_enabled(&app, enabled))
+        .await
+        .map_err(|e| format!("切换悬浮窗开关失败: {e}"))?
 }
 
 fn cached_agy_quota_if_fresh(
@@ -1827,6 +2211,179 @@ pub async fn quota_widget_agy_quota(
         }
     }
     result
+}
+
+/// 本地今日零点至当前时刻的 Unix 秒区间（兼容夏令时跳变）。
+fn local_today_range_secs() -> (i64, i64) {
+    use chrono::{Local, TimeZone};
+    let now = Local::now();
+    let naive_midnight = now
+        .date_naive()
+        .and_hms_opt(0, 0, 0)
+        .expect("valid midnight");
+    let start = match Local.from_local_datetime(&naive_midnight) {
+        chrono::LocalResult::Single(dt) => dt.timestamp(),
+        chrono::LocalResult::Ambiguous(earliest, _) => earliest.timestamp(),
+        chrono::LocalResult::None => now.timestamp(),
+    };
+    let end = now.timestamp().max(start);
+    (start, end)
+}
+
+/// 查询当天总用量汇总（复用 `Database::get_usage_summary`）。
+#[tauri::command]
+pub async fn quota_widget_today_usage(
+    app_state: tauri::State<'_, crate::store::AppState>,
+) -> Result<WidgetTodayUsage, String> {
+    let db = app_state.db.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let (start, end) = local_today_range_secs();
+        let summary = db
+            .get_usage_summary(Some(start), Some(end), None, None, None)
+            .map_err(|e| e.to_string())?;
+        Ok(WidgetTodayUsage {
+            real_total_tokens: summary.real_total_tokens,
+            total_requests: summary.total_requests,
+            total_cost: summary.total_cost,
+            total_input_tokens: summary.total_input_tokens,
+            total_output_tokens: summary.total_output_tokens,
+            total_cache_read_tokens: summary.total_cache_read_tokens,
+            total_cache_creation_tokens: summary.total_cache_creation_tokens,
+        })
+    })
+    .await
+    .map_err(|e| format!("今日用量查询任务失败: {e}"))?
+}
+
+/// 请求显示或更新独立穿透式 Tip 窗口。
+///
+/// 必须是 async 命令：首次悬停懒创建 `quota-widget-tip` 窗口会调用
+/// `WebviewWindowBuilder::build()`，Windows 上在同步命令里建窗会触发 WebView2 主线程死锁
+/// （导致悬浮窗与主窗口全部无响应）。
+#[tauri::command]
+pub async fn quota_widget_tip_show(
+    app: AppHandle,
+    payload: serde_json::Value,
+    anchor: Option<TipAnchor>,
+    placement: Option<TipPlacement>,
+    client_seq: Option<u64>,
+) {
+    if DRAG_SESSION.lock_recover().active {
+        return;
+    }
+    let Some(widget) = widget_window(&app) else {
+        return;
+    };
+    if !widget.is_visible().unwrap_or(false) {
+        return;
+    }
+    if cursor_is_near_widget(&app, &widget) == Some(false) {
+        hide_tip_window(&app);
+        let _ = app.emit_to(WIDGET_LABEL, TIP_HIDDEN_EVENT, ());
+        return;
+    }
+    let (Ok(widget_pos), Ok(widget_size)) = (widget.outer_position(), widget.outer_size()) else {
+        return;
+    };
+    let scale = widget.scale_factor().unwrap_or(1.0).max(0.5);
+    let anchor_phys = if let Some(a) = anchor {
+        let left = widget_pos.x + (a.x * scale).round() as i32;
+        let top = widget_pos.y + (a.y * scale).round() as i32;
+        let right = widget_pos.x + ((a.x + a.width.max(1.0)) * scale).round() as i32;
+        let bottom = widget_pos.y + ((a.y + a.height.max(1.0)) * scale).round() as i32;
+        (left, top, right, bottom)
+    } else {
+        (
+            widget_pos.x,
+            widget_pos.y,
+            widget_pos.x + widget_size.width as i32,
+            widget_pos.y + widget_size.height as i32,
+        )
+    };
+    let dock_edge = {
+        let state = *RUNTIME_STATE.lock_recover();
+        if state.mode == WidgetMode::Docked {
+            state.dock.map(|d| d.edge)
+        } else {
+            None
+        }
+    };
+    let Some(packet) = TIP_STATE.lock_recover().apply_show_request(
+        client_seq,
+        payload,
+        anchor_phys,
+        placement.unwrap_or(TipPlacement::Auto),
+        dock_edge,
+    ) else {
+        return;
+    };
+    if ensure_tip_window_async(&app).await.is_none() {
+        return;
+    }
+    let still_current = {
+        let state = TIP_STATE.lock_recover();
+        state.visible && state.seq == packet.seq
+    };
+    if !still_current {
+        return;
+    }
+    let _ = app.emit_to(WIDGET_TIP_LABEL, TIP_DATA_EVENT, packet);
+}
+
+/// 隐藏自定义 Tip 窗口。
+#[tauri::command]
+pub fn quota_widget_tip_hide(app: AppHandle, client_seq: Option<u64>) {
+    hide_tip_window_with_seq(&app, client_seq);
+}
+
+/// 自定义 Tip 窗口冷启动首帧拉取最新数据包。
+#[tauri::command]
+pub fn quota_widget_tip_bootstrap() -> Option<TipRenderPacket> {
+    let state = TIP_STATE.lock_recover();
+    if state.visible {
+        state.packet.clone()
+    } else {
+        None
+    }
+}
+
+/// 自定义 Tip 窗口回报真实尺寸后精确定位并无焦点显现。
+#[tauri::command]
+pub fn quota_widget_tip_layout(app: AppHandle, seq: u64, width: f64, height: f64) {
+    if DRAG_SESSION.lock_recover().active {
+        hide_tip_window(&app);
+        return;
+    }
+    let (anchor_phys, placement, dock_edge) = {
+        let state = TIP_STATE.lock_recover();
+        if !state.visible || state.seq != seq {
+            return;
+        }
+        let Some(anchor) = state.anchor_phys else {
+            return;
+        };
+        (anchor, state.placement, state.dock_edge)
+    };
+    let Some(tip) = tip_window(&app) else {
+        return;
+    };
+    let (monitors, primary) = collect_monitors(&app);
+    let Some(m) = monitor_for_phys_rect(
+        anchor_phys.0,
+        anchor_phys.1,
+        anchor_phys.2,
+        anchor_phys.3,
+        &monitors,
+    )
+    .or(primary)
+    .or_else(|| monitors.first().copied()) else {
+        return;
+    };
+    let clamped_w = width.clamp(TIP_MIN_WIDTH, TIP_MAX_WIDTH);
+    let clamped_h = height.clamp(TIP_MIN_HEIGHT, TIP_MAX_HEIGHT);
+    let (tx, ty) = tip_frame(anchor_phys, placement, dock_edge, clamped_w, clamped_h, m);
+    platform::show_tip(&tip, seq, tx, ty, clamped_w, clamped_h, m.scale);
+    spawn_tip_cursor_watcher(&app);
 }
 
 // ─── 平台：玻璃 ──────────────────────────────────────────────────────────────
@@ -1988,6 +2545,41 @@ mod platform {
             });
         });
     }
+
+    pub fn init_tip(window: &WebviewWindow) {
+        let target = window.clone();
+        let _ = window.run_on_main_thread(move || {
+            if let Some(ns_window) = ns_window(&target) {
+                ns_window.setCollectionBehavior(
+                    ns_window.collectionBehavior()
+                        | NSWindowCollectionBehavior::FullScreenAuxiliary,
+                );
+            }
+        });
+    }
+
+    pub fn show_tip(
+        window: &WebviewWindow,
+        seq: u64,
+        x: i32,
+        y: i32,
+        width: f64,
+        height: f64,
+        _scale: f64,
+    ) {
+        let state = super::TIP_STATE.lock_recover();
+        if !state.visible || state.seq != seq {
+            return;
+        }
+        drop(state);
+        let _ = window.set_position(tauri::PhysicalPosition::new(x, y));
+        let _ = window.set_size(tauri::LogicalSize::new(width, height));
+        let _ = window.show();
+    }
+
+    pub fn hide_tip(window: &WebviewWindow) {
+        let _ = window.hide();
+    }
 }
 
 #[cfg(target_os = "windows")]
@@ -2010,11 +2602,13 @@ mod platform {
     use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
     use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        DefWindowProcW, GetWindowLongW, GetWindowRect, SetWindowLongW, SetWindowPos, GWL_EXSTYLE,
-        GWL_STYLE, STYLESTRUCT, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-        SWP_NOZORDER, WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_NCACTIVATE, WM_NCDESTROY, WM_NCPAINT,
-        WM_STYLECHANGING, WS_CAPTION, WS_EX_WINDOWEDGE, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP,
-        WS_SYSMENU, WS_THICKFRAME,
+        DefWindowProcW, GetWindowLongW, GetWindowRect, SetWindowLongW, SetWindowPos, ShowWindow,
+        GWL_EXSTYLE, GWL_STYLE, HTTRANSPARENT, HWND_TOPMOST, MA_NOACTIVATE, STYLESTRUCT,
+        SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
+        SW_HIDE, WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_MOUSEACTIVATE, WM_NCACTIVATE, WM_NCDESTROY,
+        WM_NCHITTEST, WM_NCPAINT, WM_STYLECHANGING, WS_CAPTION, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+        WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_EX_WINDOWEDGE, WS_MAXIMIZEBOX, WS_MINIMIZEBOX,
+        WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
     };
 
     use super::{DockEdge, SurfaceMode};
@@ -2023,6 +2617,10 @@ mod platform {
     const RADIUS: f64 = 8.0;
     /// 悬浮窗专用 Win32 子类 ID（"CSQW"），仅挂在 `quota-widget` 窗口上。
     const CHROME_SUBCLASS_ID: usize = 0x4353_5157;
+    /// 自定义穿透 Tip 窗口专用 Win32 子类 ID（"CSQT"）。
+    const TIP_SUBCLASS_ID: usize = 0x4353_5154;
+    const TIP_EX_STYLES: u32 =
+        WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT | WS_EX_LAYERED;
     const DWMWA_COLOR_NONE: u32 = 0xffff_fffe;
     const STRIP_STYLES: u32 =
         WS_CAPTION | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU;
@@ -2338,6 +2936,180 @@ mod platform {
             }
         });
     }
+
+    /// 穿透式无焦点 Tip 窗口专用子类：屏蔽非客户区、强制鼠标穿透与不抢焦点扩展样式。
+    unsafe extern "system" fn tip_chrome_subclass(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+        _uid_subclass: usize,
+        _ref_data: usize,
+    ) -> LRESULT {
+        match msg {
+            WM_STYLECHANGING if lparam != 0 => {
+                let ss = &mut *(lparam as *mut STYLESTRUCT);
+                if wparam as i32 == GWL_STYLE {
+                    ss.styleNew = (ss.styleNew & !STRIP_STYLES) | WS_POPUP;
+                } else if wparam as i32 == GWL_EXSTYLE {
+                    ss.styleNew = (ss.styleNew & !WS_EX_WINDOWEDGE) | TIP_EX_STYLES;
+                }
+            }
+            WM_NCPAINT => return 0,
+            WM_NCACTIVATE => return DefWindowProcW(hwnd, msg, wparam, -1),
+            WM_MOUSEACTIVATE => return MA_NOACTIVATE as LRESULT,
+            WM_NCHITTEST => return HTTRANSPARENT as LRESULT,
+            WM_NCDESTROY => {
+                RemoveWindowSubclass(hwnd, Some(tip_chrome_subclass), TIP_SUBCLASS_ID);
+            }
+            _ => {}
+        }
+        DefSubclassProc(hwnd, msg, wparam, lparam)
+    }
+
+    unsafe fn strip_tip_chrome(hwnd: isize) {
+        let style = GetWindowLongW(hwnd as _, GWL_STYLE) as u32;
+        let stripped = (style & !STRIP_STYLES) | WS_POPUP;
+        let ex_style = GetWindowLongW(hwnd as _, GWL_EXSTYLE) as u32;
+        let next_ex = (ex_style & !WS_EX_WINDOWEDGE) | TIP_EX_STYLES;
+        let dirty = stripped != style || next_ex != ex_style;
+        if dirty {
+            if stripped != style {
+                SetWindowLongW(hwnd as _, GWL_STYLE, stripped as i32);
+            }
+            if next_ex != ex_style {
+                SetWindowLongW(hwnd as _, GWL_EXSTYLE, next_ex as i32);
+            }
+            SetWindowPos(
+                hwnd as _,
+                std::ptr::null_mut(),
+                0,
+                0,
+                0,
+                0,
+                SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
+        let none = DWMWA_COLOR_NONE;
+        let backdrop = DWMSBT_NONE as u32;
+        let corners = DWMWCP_DONOTROUND;
+        DwmSetWindowAttribute(
+            hwnd as _,
+            DWMWA_SYSTEMBACKDROP_TYPE as u32,
+            &backdrop as *const _ as _,
+            std::mem::size_of_val(&backdrop) as u32,
+        );
+        DwmSetWindowAttribute(
+            hwnd as _,
+            DWMWA_WINDOW_CORNER_PREFERENCE as u32,
+            &corners as *const _ as _,
+            std::mem::size_of_val(&corners) as u32,
+        );
+        DwmSetWindowAttribute(
+            hwnd as _,
+            DWMWA_BORDER_COLOR as u32,
+            &none as *const _ as _,
+            std::mem::size_of_val(&none) as u32,
+        );
+        DwmSetWindowAttribute(
+            hwnd as _,
+            DWMWA_CAPTION_COLOR as u32,
+            &none as *const _ as _,
+            std::mem::size_of_val(&none) as u32,
+        );
+        DwmSetWindowAttribute(
+            hwnd as _,
+            DWMWA_TEXT_COLOR as u32,
+            &none as *const _ as _,
+            std::mem::size_of_val(&none) as u32,
+        );
+    }
+
+    pub fn init_tip(window: &WebviewWindow) {
+        let target = window.clone();
+        let _ = window.run_on_main_thread(move || {
+            let Ok(hwnd) = target.hwnd() else {
+                return;
+            };
+            // SAFETY: 主线程上的存活窗口；`.transparent(true)` 已由 tao 启用透明画布，
+            // 这里仅剥离非客户区样式并挂穿透/不抢焦点子类，不再重复调用 DwmExtendFrameIntoClientArea。
+            unsafe {
+                SetWindowSubclass(hwnd.0 as _, Some(tip_chrome_subclass), TIP_SUBCLASS_ID, 0);
+                strip_tip_chrome(hwnd.0 as isize);
+            }
+        });
+    }
+
+    pub fn show_tip(
+        window: &WebviewWindow,
+        seq: u64,
+        x: i32,
+        y: i32,
+        width: f64,
+        height: f64,
+        scale: f64,
+    ) {
+        let phys_w = (width * scale).round().max(1.0) as i32;
+        let phys_h = (height * scale).round().max(1.0) as i32;
+        let target = window.clone();
+        let _ = window.run_on_main_thread(move || {
+            {
+                let state = super::TIP_STATE.lock_recover();
+                if !state.visible || state.seq != seq {
+                    return;
+                }
+            }
+            let Ok(hwnd) = target.hwnd() else {
+                return;
+            };
+            // SAFETY: 主线程上一次性按目标屏物理尺寸与坐标显现（HWND_TOPMOST + SWP_NOACTIVATE），
+            // 跨 DPI 显示器移动触发 WM_DPICHANGED 时再按目标物理框校准一次。
+            unsafe {
+                SetWindowSubclass(hwnd.0 as _, Some(tip_chrome_subclass), TIP_SUBCLASS_ID, 0);
+                strip_tip_chrome(hwnd.0 as isize);
+                let dpi = GetDpiForWindow(hwnd.0 as _);
+                SetWindowPos(
+                    hwnd.0 as _,
+                    HWND_TOPMOST,
+                    x,
+                    y,
+                    phys_w,
+                    phys_h,
+                    SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                );
+                if GetDpiForWindow(hwnd.0 as _) != dpi {
+                    SetWindowPos(
+                        hwnd.0 as _,
+                        HWND_TOPMOST,
+                        x,
+                        y,
+                        phys_w,
+                        phys_h,
+                        SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                    );
+                }
+            }
+        });
+    }
+
+    /// Windows 上 `show_tip` 直接走 Win32 `SetWindowPos(..., SWP_SHOWWINDOW)`（未改 tao 内部
+    /// `WindowFlags::VISIBLE`），因此隐藏也必须对称调用 `ShowWindow(SW_HIDE)`，否则
+    /// `window.hide()` 会被 tao 误判为「本来就隐藏」而直接跳过。
+    pub fn hide_tip(window: &WebviewWindow) {
+        let target = window.clone();
+        let _ = window.run_on_main_thread(move || {
+            if super::TIP_STATE.lock_recover().visible {
+                return;
+            }
+            let Ok(hwnd) = target.hwnd() else {
+                return;
+            };
+            // SAFETY: 主线程上的存活窗口。
+            unsafe {
+                ShowWindow(hwnd.0 as _, SW_HIDE);
+            }
+        });
+    }
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
@@ -2358,6 +3130,31 @@ mod platform {
 
     pub fn apply(_window: &WebviewWindow, _width: f64, _height: f64, _surface: super::SurfaceMode) {
     }
+
+    pub fn init_tip(_window: &WebviewWindow) {}
+
+    pub fn show_tip(
+        window: &WebviewWindow,
+        seq: u64,
+        x: i32,
+        y: i32,
+        width: f64,
+        height: f64,
+        _scale: f64,
+    ) {
+        let state = super::TIP_STATE.lock_recover();
+        if !state.visible || state.seq != seq {
+            return;
+        }
+        drop(state);
+        let _ = window.set_position(tauri::PhysicalPosition::new(x, y));
+        let _ = window.set_size(tauri::LogicalSize::new(width, height));
+        let _ = window.show();
+    }
+
+    pub fn hide_tip(window: &WebviewWindow) {
+        let _ = window.hide();
+    }
 }
 
 #[cfg(test)]
@@ -2366,10 +3163,10 @@ mod tests {
 
     use super::{
         cached_agy_quota_if_fresh, clamp_to_monitor, default_position, detect_dock_edge,
-        docked_frame, is_outer_edge, is_pulled_past_undock, nearest_outer_edge,
-        nudge_y_within_monitor, peeking_frame, pill_size, resolve_position, resolve_saved_dock,
-        undock_frame, DockEdge, MonitorWorkArea, WidgetDock, AGY_REFRESH_DEBOUNCE,
-        UNDOCK_THRESHOLD_PX,
+        docked_frame, is_outer_edge, is_pulled_past_undock, local_today_range_secs,
+        nearest_outer_edge, nudge_y_within_monitor, peeking_frame, pill_size, resolve_position,
+        resolve_saved_dock, tip_frame, undock_frame, DockEdge, MonitorWorkArea, TipPlacement,
+        WidgetDock, AGY_REFRESH_DEBOUNCE, UNDOCK_THRESHOLD_PX,
     };
     use crate::app_config::AppType;
     use crate::services::subscription::{CredentialStatus, SubscriptionQuota};
@@ -2741,22 +3538,22 @@ mod tests {
 
     #[test]
     fn dock_peek_and_undock_frames_align_flush_and_stay_inside_work_area() {
-        // 卡片中心在 y=260 处靠右吸附：胶囊 (28x132) 应严丝合缝贴右侧并垂直居中
+        // 卡片中心在 y=260 处靠右吸附：胶囊 (20x108) 应严丝合缝贴右侧并垂直居中
         let (dock, pw, ph) = docked_frame(DockEdge::Right, 1772, 260, PRIMARY_1080P);
         assert_eq!((pw, ph), pill_size(DockEdge::Right));
         assert_eq!(
             dock,
             WidgetDock {
                 edge: DockEdge::Right,
-                x: 1920 - 28,
-                y: 260 - 66,
+                x: 1920 - 20,
+                y: 260 - 54,
             }
         );
 
-        // 胶囊沿右侧微调 12px 不应触发脱离；拖离 40px (> 36px) 触发脱离
+        // 胶囊沿右侧微调 14px 不应触发脱离；拖离 44px (> 36px) 触发脱离
         assert!(!is_pulled_past_undock(
-            1880,
-            194,
+            1886,
+            206,
             pw,
             ph,
             DockEdge::Right,
@@ -2764,8 +3561,8 @@ mod tests {
             UNDOCK_THRESHOLD_PX,
         ));
         assert!(is_pulled_past_undock(
-            1850,
-            194,
+            1856,
+            206,
             pw,
             ph,
             DockEdge::Right,
@@ -2774,46 +3571,46 @@ mod tests {
         ));
 
         // 单击胶囊原地预览：紧贴右侧留 6px 间距并垂直居中于胶囊
-        let peek_pos = peeking_frame(dock, 296.0, 140.0, PRIMARY_1080P);
-        assert_eq!(peek_pos, (1920 - 296 - 6, 260 - 70));
+        let peek_pos = peeking_frame(dock, 268.0, 140.0, PRIMARY_1080P);
+        assert_eq!(peek_pos, (1920 - 268 - 6, 260 - 70));
 
-        // 拖出还原为自由卡片：落点偏内时直接居中于胶囊落点（1700 + 14 - 148 = 1566）
+        // 拖出还原为自由卡片：落点偏内时直接居中于胶囊落点（1700 + 10 - 134 = 1576）
         let card_pos = undock_frame(
             1700,
-            194,
+            206,
             DockEdge::Right,
-            296.0,
+            268.0,
             140.0,
             &[PRIMARY_1080P],
             Some(PRIMARY_1080P),
         );
-        assert_eq!(card_pos, Some((1566, 190)));
+        assert_eq!(card_pos, Some((1576, 190)));
         // 落点靠右边界时夹紧在工作区内并至少留 16px 边距，避免立刻再次贴边
         let clamped_pos = undock_frame(
             1830,
-            194,
+            206,
             DockEdge::Right,
-            296.0,
+            268.0,
             140.0,
             &[PRIMARY_1080P],
             Some(PRIMARY_1080P),
         );
-        assert_eq!(clamped_pos, Some((1920 - 296 - 16, 190)));
+        assert_eq!(clamped_pos, Some((1920 - 268 - 16, 190)));
 
-        // 顶部灵动岛胶囊 (132x28) 停靠与预览
+        // 顶部灵动岛胶囊 (108x20) 停靠与预览
         let (top_dock, tw, th) = docked_frame(DockEdge::Top, 960, 40, PRIMARY_1080P);
         assert_eq!((tw, th), pill_size(DockEdge::Top));
         assert_eq!(
             top_dock,
             WidgetDock {
                 edge: DockEdge::Top,
-                x: 960 - 66,
+                x: 960 - 54,
                 y: 0,
             }
         );
         assert_eq!(
-            peeking_frame(top_dock, 296.0, 120.0, PRIMARY_1080P),
-            (960 - 148, 6)
+            peeking_frame(top_dock, 268.0, 120.0, PRIMARY_1080P),
+            (960 - 134, 6)
         );
     }
 
@@ -2830,7 +3627,7 @@ mod tests {
         // 曾经在单屏右侧停靠，后来右边新接了副屏 -> 原右侧不再是外边缘，自动退回自由悬浮
         let saved = WidgetDock {
             edge: DockEdge::Right,
-            x: 1892,
+            x: 1900,
             y: 220,
         };
         assert!(
@@ -2840,14 +3637,14 @@ mod tests {
         // 副屏被拔掉后，保存在副屏右侧的胶囊优雅退回主屏右侧同高度
         let on_unplugged = WidgetDock {
             edge: DockEdge::Right,
-            x: 3812,
+            x: 3820,
             y: 300,
         };
         let (resolved, mon) = resolve_saved_dock(on_unplugged, &[left_screen], Some(left_screen))
             .expect("should fall back to primary right outer edge");
         assert_eq!(mon, left_screen);
         assert_eq!(resolved.edge, DockEdge::Right);
-        assert_eq!(resolved.x, 1920 - 28);
+        assert_eq!(resolved.x, 1920 - 20);
 
         // 三屏居中屏左右均为内接缝时，右键「贴边收起」自动选择顶部外边缘
         let far_left = MonitorWorkArea {
@@ -2860,11 +3657,195 @@ mod tests {
         let nearest = nearest_outer_edge(
             800,
             200,
-            296.0,
+            268.0,
             120.0,
             &[far_left, left_screen, right_screen],
             Some(left_screen),
         );
         assert_eq!(nearest.map(|(e, _)| e), Some(DockEdge::Top));
+    }
+
+    #[test]
+    fn tip_frame_positions_relative_to_docked_capsule_and_floating_card() {
+        // 顶部胶囊：Tip 居中于胶囊下方，gap=2px
+        let top_anchor = (906, 0, 1014, 20);
+        assert_eq!(
+            tip_frame(
+                top_anchor,
+                TipPlacement::Auto,
+                Some(DockEdge::Top),
+                228.0,
+                120.0,
+                PRIMARY_1080P,
+            ),
+            (960 - 114, 22)
+        );
+        // 顶部胶囊贴近右缘：Tip 夹紧在工作区右边距 4px 内
+        let top_right_anchor = (1804, 0, 1912, 20);
+        assert_eq!(
+            tip_frame(
+                top_right_anchor,
+                TipPlacement::Auto,
+                Some(DockEdge::Top),
+                228.0,
+                120.0,
+                PRIMARY_1080P,
+            ),
+            (1920 - 228 - 4, 22)
+        );
+        // 右侧胶囊：Tip 落在左侧并垂直居中
+        let right_anchor = (1900, 200, 1920, 308);
+        assert_eq!(
+            tip_frame(
+                right_anchor,
+                TipPlacement::Auto,
+                Some(DockEdge::Right),
+                228.0,
+                120.0,
+                PRIMARY_1080P,
+            ),
+            (1900 - 2 - 228, 254 - 60)
+        );
+        // 左侧胶囊：Tip 落在右侧并垂直居中
+        let left_anchor = (0, 200, 20, 308);
+        assert_eq!(
+            tip_frame(
+                left_anchor,
+                TipPlacement::Auto,
+                Some(DockEdge::Left),
+                228.0,
+                120.0,
+                PRIMARY_1080P,
+            ),
+            (22, 254 - 60)
+        );
+        // 自由悬浮卡片在右半屏：自动向左弹出
+        let float_right = (1600, 80, 1868, 120);
+        assert_eq!(
+            tip_frame(
+                float_right,
+                TipPlacement::Auto,
+                None,
+                228.0,
+                100.0,
+                PRIMARY_1080P,
+            ),
+            (1600 - 2 - 228, 100 - 50)
+        );
+        // 自由悬浮卡片在左半屏：自动向右弹出
+        let float_left = (20, 80, 288, 120);
+        assert_eq!(
+            tip_frame(
+                float_left,
+                TipPlacement::Auto,
+                None,
+                228.0,
+                100.0,
+                PRIMARY_1080P,
+            ),
+            (290, 100 - 50)
+        );
+        // 贴近底部且指定 Below 时：自动翻到上方
+        let bottom_anchor = (600, 960, 868, 1000);
+        assert_eq!(
+            tip_frame(
+                bottom_anchor,
+                TipPlacement::Below,
+                None,
+                228.0,
+                100.0,
+                PRIMARY_1080P,
+            ),
+            (734 - 114, 960 - 2 - 100)
+        );
+    }
+
+    #[test]
+    fn local_today_range_starts_at_or_before_now() {
+        let (start, end) = local_today_range_secs();
+        assert!(start <= end);
+        assert!(end - start <= 90_000);
+    }
+
+    #[test]
+    fn tip_state_rejects_out_of_order_client_seq() {
+        let mut state = super::TipRuntimeState::initial();
+        let anchor = (894, 0, 1026, 26);
+
+        // 同步 tipHide(11) 先于异步 tipShow(10) 到达：乱序旧 tipShow 必须被丢弃
+        assert!(state.apply_hide_request(Some(11)));
+        assert!(!state.visible);
+        assert!(state
+            .apply_show_request(
+                Some(10),
+                serde_json::json!({ "kind": "capsule" }),
+                anchor,
+                TipPlacement::Auto,
+                Some(DockEdge::Top),
+            )
+            .is_none());
+        assert!(!state.visible);
+
+        // 新的 tipShow(12) 正常生效；旧的 tipHide(9) 不得误关新 Tip
+        let packet = state
+            .apply_show_request(
+                Some(12),
+                serde_json::json!({ "kind": "capsule" }),
+                anchor,
+                TipPlacement::Auto,
+                Some(DockEdge::Top),
+            )
+            .expect("newer client_seq must be accepted");
+        assert!(state.visible);
+        assert_eq!(state.seq, packet.seq);
+        assert!(!state.apply_hide_request(Some(9)));
+        assert!(state.visible);
+
+        // 后端主动隐藏（无 client_seq，如点击展开 / 拖动 / 光标移出兜底）始终生效
+        assert!(state.apply_hide_request(None));
+        assert!(!state.visible);
+        assert!(state.packet.is_none());
+    }
+
+    #[test]
+    fn window_creating_commands_must_be_async() {
+        // 编译期回归守卫：Windows 上在同步命令里调用 WebviewWindowBuilder::build() 会触发
+        // WebView2 主线程死锁，此处强制验证所有会建窗的命令保持为 async fn。
+        fn assert_returns_future<F, Fut>(_f: F)
+        where
+            Fut: std::future::Future,
+        {
+        }
+        fn assert_tip_show_is_async<F, Fut>(f: F)
+        where
+            F: Fn(
+                tauri::AppHandle,
+                serde_json::Value,
+                Option<super::TipAnchor>,
+                Option<TipPlacement>,
+                Option<u64>,
+            ) -> Fut,
+            Fut: std::future::Future<Output = ()>,
+        {
+            assert_returns_future::<F, Fut>(f);
+        }
+        fn assert_set_enabled_is_async<F, Fut>(f: F)
+        where
+            F: Fn(tauri::AppHandle, bool) -> Fut,
+            Fut: std::future::Future<Output = Result<(), String>>,
+        {
+            assert_returns_future::<F, Fut>(f);
+        }
+        fn assert_hide_is_async<F, Fut>(f: F)
+        where
+            F: Fn(tauri::AppHandle) -> Fut,
+            Fut: std::future::Future<Output = ()>,
+        {
+            assert_returns_future::<F, Fut>(f);
+        }
+
+        assert_tip_show_is_async(super::quota_widget_tip_show);
+        assert_set_enabled_is_async(super::quota_widget_set_enabled);
+        assert_hide_is_async(super::quota_widget_hide);
     }
 }

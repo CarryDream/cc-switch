@@ -549,7 +549,11 @@ pub fn run() {
 
     let window_state = tauri_plugin_window_state::Builder::default()
         .with_state_flags(window_state_flags())
-        .with_denylist(&[tray_panel::PANEL_LABEL, quota_widget::WIDGET_LABEL]);
+        .with_denylist(&[
+            tray_panel::PANEL_LABEL,
+            quota_widget::WIDGET_LABEL,
+            quota_widget::WIDGET_TIP_LABEL,
+        ]);
     #[cfg(target_os = "linux")]
     let window_state = window_state.skip_initial_state("main");
 
@@ -558,9 +562,10 @@ pub fn run() {
         .plugin(tauri_plugin_deep_link::init())
         // 拦截窗口关闭：根据设置决定是否最小化到托盘
         .on_window_event(|window, event| {
-            // 托盘面板和用量悬浮窗自己处理关闭（只隐藏），不走主窗口的「最小化到托盘 / 退出」
+            // 托盘面板、用量悬浮窗及 Tip 窗口自己处理关闭（只隐藏），不走主窗口的「最小化到托盘 / 退出」
             if window.label() == tray_panel::PANEL_LABEL
                 || window.label() == quota_widget::WIDGET_LABEL
+                || window.label() == quota_widget::WIDGET_TIP_LABEL
             {
                 return;
             }
@@ -1894,6 +1899,11 @@ pub fn run() {
             quota_widget::quota_widget_hide,
             quota_widget::quota_widget_set_enabled,
             quota_widget::quota_widget_agy_quota,
+            quota_widget::quota_widget_today_usage,
+            quota_widget::quota_widget_tip_show,
+            quota_widget::quota_widget_tip_hide,
+            quota_widget::quota_widget_tip_bootstrap,
+            quota_widget::quota_widget_tip_layout,
             tray::tray_app_page_seen,
             commands::exit_proxy_apps_in_mode,
             commands::get_proxy_status,

@@ -39,6 +39,9 @@ export interface PanelTexts {
   refreshing: string;
   updatedJustNow: string;
   updatedAgo: string;
+  /** 当天总用量摘要标签与请求次数模板（`{count}`） */
+  todayUsage?: string;
+  todayRequests?: string;
   /** 某一档还有多久重置：`{when}` 是下面几个单位拼出的时长 */
   resetsIn: string;
   /** 时长单位：`{n}` 是数字；最多取两级，中间用 `durationSep` 隔开 */

@@ -2,18 +2,20 @@ import {
   useCallback,
   useEffect,
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
-  type CSSProperties,
   type MouseEvent,
   type WheelEvent,
 } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
+  USAGE_LOG_RECORDED_EVENT,
   WIDGET_CHANGED_EVENT,
   WIDGET_DOCK_HINT_EVENT,
   WIDGET_MODE_CHANGED_EVENT,
+  WIDGET_TIP_HIDDEN_EVENT,
   WIDGET_VISIBILITY_EVENT,
   quotaWidgetApi,
   type AgyQuotaTier,
@@ -22,14 +24,21 @@ import {
   type PanelQuota,
   type PanelQuotaLine,
   type PanelTexts,
+  type TipAnchor,
+  type TipPlacement,
+  type TipTierLine,
+  type TipTodayBlock,
   type TrayPanelState,
   type WidgetDock,
   type WidgetDockHint,
   type WidgetMode,
   type WidgetModeChanged,
+  type WidgetTipPayload,
+  type WidgetTodayUsage,
   type WidgetVisibility,
 } from "./api";
 import { formatResetIn, formatResetWhen } from "./formatReset";
+import { formatWidgetCost, formatWidgetTokens } from "./formatUsage";
 import {
   clearSavedDock,
   clearSavedPosition,
@@ -45,7 +54,6 @@ import {
 import { useWidgetTheme } from "./useWidgetTheme";
 import {
   QuotaBar,
-  quotaStatus,
   quotaTone,
   type QuotaBarVariant,
   type QuotaTone,
@@ -74,8 +82,12 @@ const CAPSULE_WHEEL_THROTTLE_MS = 120;
 /** 胶囊最多同时展示的可点击圆点数（超过时以选中项为中心滑动窗口，滚轮可遍历全部）。 */
 const CAPSULE_MAX_VISIBLE_DOTS = 6;
 /** 贴边态冷启动传给后端的默认展开卡片尺寸占位（展开后由 useLayoutEffect 按实测高度修正）。 */
-const DEFAULT_CARD_WIDTH = 296;
+const DEFAULT_CARD_WIDTH = 268;
 const DEFAULT_CARD_HEIGHT = 84;
+/** `usage-log-recorded` 刷新今日用量的前端防抖间隔（毫秒）。 */
+const TODAY_USAGE_DEBOUNCE_MS = 500;
+/** 悬停触发自定义 Tip 的默认延迟（毫秒；已有 Tip 打开时切换元素零延迟）。 */
+const TIP_SHOW_DELAY_MS = 180;
 /** Antigravity 额度多久问一次：每次都是实打实的网络请求，不能跟主刷新一样勤。 */
 const AGY_REFRESH_INTERVAL = 300_000;
 /** 重新显示悬浮窗时，距上次 AGY 查询超过该间隔才顺带补查。 */
@@ -156,11 +168,16 @@ function measureElement(el: HTMLElement | null): {
   width: number;
   height: number;
 } {
-  if (!el) return { width: 296, height: 84 };
+  if (!el) return { width: DEFAULT_CARD_WIDTH, height: DEFAULT_CARD_HEIGHT };
   const rect = el.getBoundingClientRect();
-  const width = rect.width > 0 ? Math.ceil(rect.width) : el.offsetWidth || 296;
+  const width =
+    rect.width > 0
+      ? Math.ceil(rect.width)
+      : el.offsetWidth || DEFAULT_CARD_WIDTH;
   const height =
-    rect.height > 0 ? Math.ceil(rect.height) : el.offsetHeight || 84;
+    rect.height > 0
+      ? Math.ceil(rect.height)
+      : el.offsetHeight || DEFAULT_CARD_HEIGHT;
   return { width, height };
 }
 
@@ -337,30 +354,70 @@ function hasDualAgy(tiers: AgyQuotaTier[] | null): boolean {
   );
 }
 
-/** 悬停说明：供应商名 + 全部档行（每周等都在这里）+ 重置倒计时。 */
-function rowTooltip(
-  name: string,
-  appTag: string | undefined,
-  quota: PanelQuota,
-  texts: PanelTexts,
-  now: number,
-): string | undefined {
-  const title = appTag ? `${name} (${appTag})` : name;
-  const rows = quota.lines.map((line) => {
-    const reset = line.resetsAt
-      ? formatResetIn(line.resetsAt, now, texts)
+function anchorFromElement(el: Element | null): TipAnchor | null {
+  if (!el) return null;
+  const rect = el.getBoundingClientRect();
+  if (rect.width <= 0 && rect.height <= 0) return null;
+  return {
+    x: rect.left,
+    y: rect.top,
+    width: rect.width,
+    height: rect.height,
+  };
+}
+
+function todayBreakdownLabels(
+  texts: PanelTexts | null,
+): [string, string, string, string] {
+  if (texts?.durationHours.includes("小时")) {
+    return ["输入", "输出", "缓存读", "缓存写"];
+  }
+  if (texts?.durationHours.includes("小時")) {
+    return ["輸入", "輸出", "快取讀", "快取寫"];
+  }
+  if (texts?.durationHours.includes("時間")) {
+    return ["入力", "出力", "キャッシュ読", "キャッシュ書"];
+  }
+  if (texts?.durationHours.includes("시간")) {
+    return ["입력", "출력", "캐시 읽기", "캐시 쓰기"];
+  }
+  return ["Input", "Output", "Cache read", "Cache write"];
+}
+
+function buildTodayTipBlock(
+  usage: WidgetTodayUsage | null,
+  texts: PanelTexts | null,
+): TipTodayBlock | null {
+  if (!usage) return null;
+  const label = texts?.todayUsage ?? "Today";
+  const tokensText = formatWidgetTokens(usage.realTotalTokens);
+  const requestsText =
+    usage.totalRequests > 0
+      ? (texts?.todayRequests ?? "{count} req").replace(
+          "{count}",
+          String(usage.totalRequests),
+        )
       : null;
-    return reset ? `${line.text} · ${reset}` : line.text;
-  });
-  if (quota.resetCredits != null) {
-    rows.push(
-      texts.resetCredits.replace("{count}", String(quota.resetCredits)),
-    );
+  const costText = formatWidgetCost(usage.totalCost);
+  const [inLabel, outLabel, cacheReadLabel, cacheWriteLabel] =
+    todayBreakdownLabels(texts);
+  const breakdown: Array<{ label: string; value: string }> = [
+    { label: inLabel, value: formatWidgetTokens(usage.totalInputTokens) },
+    { label: outLabel, value: formatWidgetTokens(usage.totalOutputTokens) },
+  ];
+  if (usage.totalCacheReadTokens > 0) {
+    breakdown.push({
+      label: cacheReadLabel,
+      value: formatWidgetTokens(usage.totalCacheReadTokens),
+    });
   }
-  if (quota.note) {
-    rows.push(quota.note);
+  if (usage.totalCacheCreationTokens > 0) {
+    breakdown.push({
+      label: cacheWriteLabel,
+      value: formatWidgetTokens(usage.totalCacheCreationTokens),
+    });
   }
-  return [title, ...rows].filter(Boolean).join("\n") || undefined;
+  return { label, tokensText, requestsText, costText, breakdown };
 }
 
 function lineLabel(line: PanelQuotaLine | null, texts: PanelTexts): string {
@@ -488,21 +545,31 @@ type CapsuleTone = QuotaTone | "balance" | "neutral";
 interface CapsuleItem {
   key: string;
   name: string;
+  subtitle?: string | null;
   /** 当前卡片视图下展示的主百分比（双轨为瓶颈值，5h/周为对应档位值；余额/纯文本为 null） */
   pct: number | null;
   /** 非百分比项的展示文案（如余额金额） */
   valueText: string;
-  /** 迷你进度条实心填充值（双轨时为 5 小时余量，单轨时等于 pct） */
+  /** 迷你进度条实心填充值：严格与当前展示的瓶颈百分比一致 */
   barLeft: number | null;
-  /** 双轨模式下的周额度游标位置（非双轨或无周档时为 null） */
-  weeklyLeft: number | null;
-  /** 与卡片同步的进度条变体（每周视图使用靛紫专属色阶） */
+  /** 与卡片同步的进度条变体（仅每周视图高/中余量使用靛紫专属色阶） */
   variant: QuotaBarVariant;
-  /** 语义健康色阶（驱动数字、圆点与外弧光条着色） */
+  /** 语义健康色阶（驱动进度条、选中圆点与告警读数着色） */
   tone: CapsuleTone;
   /** 是否存在可用余量（未手动指定时优先跳过 0% 耗尽项） */
   usable: boolean;
-  /** 悬停该圆点或选中该项时显示的明细提示 */
+  /** 主档位重置倒计时简写 */
+  resetText: string | null;
+  /** 胶囊总览 Tip 中的次级分档摘要（如 `5 小时 100% · 每周 22%`） */
+  subline: string | null;
+  /** 悬停圆点或卡片行时展示的完整分档明细 */
+  tiers: TipTierLine[];
+  /** 额外元信息（如可重置次数） */
+  meta: string | null;
+  /** 备注或错误信息 */
+  note: string | null;
+  isError?: boolean;
+  /** 无障碍读屏标签（不再用作浏览器原生 title） */
   tooltip: string;
 }
 
@@ -514,10 +581,79 @@ interface CapsuleSummary {
   tooltip: string;
 }
 
+function buildQuotaTierLines(
+  quota: PanelQuota,
+  texts: PanelTexts | null,
+  now: number,
+  bottleneckLine: PanelQuotaLine | null,
+): TipTierLine[] {
+  const safeTexts = texts;
+  return quota.lines.map((line) => {
+    const resetText =
+      line.resetsAt && safeTexts
+        ? formatResetIn(line.resetsAt, now, safeTexts)
+        : null;
+    if (line.left != null) {
+      const pct = clampPct(line.left);
+      const label = safeTexts ? lineLabel(line, safeTexts) : (line.tier ?? "");
+      return {
+        label,
+        pct,
+        valueText: `${pct}%`,
+        resetText,
+        tone: quotaTone(pct),
+        variant: line.tier === "weekly" ? "weekly" : "default",
+        isBottleneck: bottleneckLine != null && line === bottleneckLine,
+      };
+    }
+    if (line.emphasis) {
+      const prefix = line.text.replace(line.emphasis, "").trim() || line.text;
+      return {
+        label: prefix,
+        pct: null,
+        valueText: line.emphasis,
+        resetText,
+        tone: line.warn ? "danger" : "balance",
+      };
+    }
+    return {
+      label: line.text,
+      pct: null,
+      valueText: "",
+      resetText,
+      tone: line.warn ? "danger" : "neutral",
+    };
+  });
+}
+
+function buildAgyTierLines(
+  tiers: AgyQuotaTier[],
+  texts: PanelTexts | null,
+  now: number,
+  bottleneckName: string | null,
+): TipTierLine[] {
+  return tiers.map((tier) => {
+    const pct = clampPct(100 - tier.utilization);
+    const label = texts ? agyTierLabel(tier.name, texts) : tier.name;
+    const resetText =
+      tier.resetsAt && texts ? formatResetIn(tier.resetsAt, now, texts) : null;
+    return {
+      label,
+      pct,
+      valueText: `${pct}%`,
+      resetText,
+      tone: quotaTone(pct),
+      variant: isAgyWeekly(tier.name) ? "weekly" : "default",
+      isBottleneck: bottleneckName != null && tier.name === bottleneckName,
+    };
+  });
+}
+
 function buildQuotaCapsuleItem(
   target: QuotaTarget,
   tierView: TierView,
   texts: PanelTexts | null,
+  now: number,
 ): CapsuleItem {
   const name = target.appTag
     ? `${target.name} (${target.appTag})`
@@ -531,24 +667,45 @@ function buildQuotaCapsuleItem(
   );
   const fiveHourLabel = texts?.tierFiveHour ?? "5h";
   const weeklyLabel = texts?.tierWeekly ?? "7d";
+  const meta =
+    quota.resetCredits != null && texts
+      ? texts.resetCredits.replace("{count}", String(quota.resetCredits))
+      : null;
 
   if (tierView === "dual" && fiveHourLine && weeklyLine) {
     const fiveLeft = clampPct(fiveHourLine.left!);
     const weekLeft = clampPct(weeklyLine.left!);
     const bottleneck = pickBottleneck(
-      { left: fiveLeft, resetsAt: fiveHourLine.resetsAt },
-      { left: weekLeft, resetsAt: weeklyLine.resetsAt },
+      {
+        left: fiveLeft,
+        resetsAt: fiveHourLine.resetsAt,
+        line: fiveHourLine,
+      },
+      {
+        left: weekLeft,
+        resetsAt: weeklyLine.resetsAt,
+        line: weeklyLine,
+      },
     );
+    const resetText =
+      bottleneck.resetsAt && texts
+        ? formatResetWhen(bottleneck.resetsAt, now, texts)
+        : null;
     return {
       key: target.key,
       name,
+      subtitle: target.appTag ?? null,
       pct: bottleneck.left,
       valueText: `${bottleneck.left}%`,
-      barLeft: fiveLeft,
-      weeklyLeft: weekLeft,
+      barLeft: bottleneck.left,
       variant: "default",
       tone: quotaTone(bottleneck.left),
       usable: bottleneck.left > 0,
+      resetText,
+      subline: `5h ${fiveLeft}% · 7d ${weekLeft}%`,
+      tiers: buildQuotaTierLines(quota, texts, now, bottleneck.line),
+      meta,
+      note: quota.note,
       tooltip: `${name} · ${fiveHourLabel} ${fiveLeft}% · ${weeklyLabel} ${weekLeft}%`,
     };
   }
@@ -571,16 +728,25 @@ function buildQuotaCapsuleItem(
         : primary.tier === "weekly"
           ? weeklyLabel
           : null;
+    const resetText =
+      primary.resetsAt && texts
+        ? formatResetWhen(primary.resetsAt, now, texts)
+        : null;
     return {
       key: target.key,
       name,
+      subtitle: target.appTag ?? null,
       pct,
       valueText: `${pct}%`,
       barLeft: pct,
-      weeklyLeft: null,
       variant,
       tone: quotaTone(pct),
       usable: pct > 0,
+      resetText,
+      subline: null,
+      tiers: buildQuotaTierLines(quota, texts, now, primary),
+      meta,
+      note: quota.note,
       tooltip: tierTag ? `${name} · ${tierTag} ${pct}%` : `${name} · ${pct}%`,
     };
   }
@@ -594,13 +760,18 @@ function buildQuotaCapsuleItem(
   return {
     key: target.key,
     name,
+    subtitle: target.appTag ?? null,
     pct: null,
     valueText,
     barLeft: null,
-    weeklyLeft: null,
     variant: "default",
     tone,
     usable: Boolean(primary?.emphasis) && !primary?.warn,
+    resetText: null,
+    subline: null,
+    tiers: buildQuotaTierLines(quota, texts, now, primary),
+    meta,
+    note: quota.note,
     tooltip: `${name} · ${valueText}`,
   };
 }
@@ -609,6 +780,8 @@ function buildAgyCapsuleItem(
   group: AgyGroup,
   tierView: TierView,
   texts: PanelTexts | null,
+  now: number,
+  staleError: string | null,
 ): CapsuleItem {
   const fiveHourTier = group.tiers.find((t) => isAgyFiveHour(t.name));
   const weeklyTier = pickWorstWeeklyTier(group.tiers);
@@ -622,16 +795,25 @@ function buildAgyCapsuleItem(
       { left: fiveLeft, resetsAt: fiveHourTier.resetsAt, tier: fiveHourTier },
       { left: weekLeft, resetsAt: weeklyTier.resetsAt, tier: weeklyTier },
     );
+    const resetText =
+      bottleneck.resetsAt && texts
+        ? formatResetWhen(bottleneck.resetsAt, now, texts)
+        : null;
     return {
       key: group.key,
       name: group.name,
       pct: bottleneck.left,
       valueText: `${bottleneck.left}%`,
-      barLeft: fiveLeft,
-      weeklyLeft: weekLeft,
+      barLeft: bottleneck.left,
       variant: "default",
       tone: quotaTone(bottleneck.left),
       usable: bottleneck.left > 0,
+      resetText,
+      subline: `5h ${fiveLeft}% · 7d ${weekLeft}%`,
+      tiers: buildAgyTierLines(group.tiers, texts, now, bottleneck.tier.name),
+      meta: null,
+      note: staleError ? `⚠ ${staleError}` : null,
+      isError: Boolean(staleError),
       tooltip: `${group.name} · ${fiveHourLabel} ${fiveLeft}% · ${weeklyLabel} ${weekLeft}%`,
     };
   }
@@ -651,6 +833,10 @@ function buildAgyCapsuleItem(
     : isAgyWeekly(chosen.name)
       ? weeklyLabel
       : chosen.name;
+  const resetText =
+    chosen.resetsAt && texts
+      ? formatResetWhen(chosen.resetsAt, now, texts)
+      : null;
 
   return {
     key: group.key,
@@ -658,10 +844,15 @@ function buildAgyCapsuleItem(
     pct,
     valueText: `${pct}%`,
     barLeft: pct,
-    weeklyLeft: null,
     variant,
     tone: quotaTone(pct),
     usable: pct > 0,
+    resetText,
+    subline: null,
+    tiers: buildAgyTierLines(group.tiers, texts, now, chosen.name),
+    meta: null,
+    note: staleError ? `⚠ ${staleError}` : null,
+    isError: Boolean(staleError),
     tooltip: `${group.name} · ${tierTag} ${pct}%`,
   };
 }
@@ -683,13 +874,17 @@ function computeCapsuleSummary(
   tierView: TierView,
   selectedKey: string | null,
   texts: PanelTexts | null,
+  now: number,
+  agyError: string | null,
 ): CapsuleSummary {
   // 严格保持与卡片行 1:1 相同的顺序，避免刷新时圆点位置跳动
   const items: CapsuleItem[] = [
     ...quotaTargets.map((target) =>
-      buildQuotaCapsuleItem(target, tierView, texts),
+      buildQuotaCapsuleItem(target, tierView, texts, now),
     ),
-    ...agyGroups.map((group) => buildAgyCapsuleItem(group, tierView, texts)),
+    ...agyGroups.map((group) =>
+      buildAgyCapsuleItem(group, tierView, texts, now, agyError),
+    ),
   ];
 
   let activeIndex =
@@ -737,6 +932,9 @@ function EdgeCapsule({
   texts,
   onMouseEnter,
   onMouseLeave,
+  onCapsuleHoverStart,
+  onDotHoverStart,
+  onHoverEnd,
   onSelectTarget,
   onPeek,
   onContextMenu,
@@ -751,6 +949,9 @@ function EdgeCapsule({
   texts: PanelTexts | null;
   onMouseEnter: () => void;
   onMouseLeave: () => void;
+  onCapsuleHoverStart: () => void;
+  onDotHoverStart: (item: CapsuleItem, el: HTMLElement) => void;
+  onHoverEnd: () => void;
   onSelectTarget: (key: string) => void;
   onPeek: () => void;
   onContextMenu: (event: MouseEvent<HTMLDivElement>) => void;
@@ -770,6 +971,7 @@ function EdgeCapsule({
     const targetEl = event.target as HTMLElement | null;
     if (targetEl?.closest(".qw-capsule-dot-btn")) return;
     event.preventDefault();
+    onHoverEnd();
     dragCleanupRef.current?.();
     const startX = event.clientX;
     const startY = event.clientY;
@@ -834,14 +1036,9 @@ function EdgeCapsule({
   const tone: CapsuleTone = active?.tone ?? "neutral";
   const variant: QuotaBarVariant = active?.variant ?? "default";
   const barLeft = active?.barLeft ?? null;
-  const weeklyLeft = active?.weeklyLeft ?? null;
   const isVertical = edge === "left" || edge === "right";
   const fillScale =
-    barLeft != null ? (barLeft > 0 ? Math.max(barLeft, 5) / 100 : 0) : 0;
-  const meterStatus = pct != null ? quotaStatus(pct) : "normal";
-  const fillStatus = barLeft != null ? quotaStatus(barLeft) : "normal";
-  const fillTone = barLeft != null ? quotaTone(barLeft) : tone;
-  const weeklyTone = weeklyLeft != null ? quotaTone(weeklyLeft) : null;
+    barLeft != null ? (barLeft > 0 ? Math.max(barLeft, 6) / 100 : 0) : 0;
   const label = active
     ? `${active.name}: ${active.valueText}`
     : (texts?.quotaWidget ?? "Usage widget");
@@ -852,7 +1049,6 @@ function EdgeCapsule({
       role="button"
       tabIndex={0}
       aria-label={label}
-      title={summary.tooltip}
       data-edge={edge}
       data-tone={tone}
       data-variant={variant}
@@ -861,11 +1057,20 @@ function EdgeCapsule({
       data-undock-ready={undockReady ? "true" : undefined}
       data-locked={locked ? "true" : undefined}
       data-refreshing={isRefreshing ? "true" : undefined}
-      onMouseEnter={onMouseEnter}
-      onMouseLeave={onMouseLeave}
+      onMouseEnter={() => {
+        onMouseEnter();
+        onCapsuleHoverStart();
+      }}
+      onMouseLeave={() => {
+        onMouseLeave();
+        onHoverEnd();
+      }}
       onMouseDown={handleMouseDown}
       onWheel={handleWheel}
-      onContextMenu={onContextMenu}
+      onContextMenu={(event) => {
+        onHoverEnd();
+        onContextMenu(event);
+      }}
       onKeyDown={(event) => {
         if (
           (event.target as HTMLElement | null)?.closest(".qw-capsule-dot-btn")
@@ -874,14 +1079,13 @@ function EdgeCapsule({
         }
         if (event.key === "Enter" || event.key === " ") {
           event.preventDefault();
+          onHoverEnd();
           onPeek();
         }
       }}
     >
-      <span className="qw-capsule-accent" aria-hidden="true" />
-      <span className="qw-capsule-grip" aria-hidden="true" />
       <div className="qw-capsule-body">
-        {summary.visibleDots.length > 0 && (
+        {summary.visibleDots.length > 1 && (
           <div
             className="qw-capsule-dots"
             role="group"
@@ -894,10 +1098,26 @@ function EdgeCapsule({
                   key={dot.key}
                   type="button"
                   className="qw-capsule-dot-btn"
-                  title={dot.tooltip}
                   aria-label={dot.tooltip}
                   aria-pressed={isSelected}
                   data-selected={isSelected ? "true" : undefined}
+                  onMouseEnter={(e) => {
+                    e.stopPropagation();
+                    onDotHoverStart(dot, e.currentTarget);
+                  }}
+                  onMouseLeave={(e) => {
+                    e.stopPropagation();
+                    const nextTarget = e.relatedTarget;
+                    const capsuleEl = e.currentTarget.closest(".qw-capsule");
+                    if (
+                      nextTarget instanceof Node &&
+                      capsuleEl?.contains(nextTarget)
+                    ) {
+                      onCapsuleHoverStart();
+                    } else {
+                      onHoverEnd();
+                    }
+                  }}
                   onMouseDown={(e) => e.stopPropagation()}
                   onClick={(e) => {
                     e.stopPropagation();
@@ -919,14 +1139,12 @@ function EdgeCapsule({
           <div
             className="qw-capsule-meter"
             aria-hidden="true"
-            data-status={meterStatus}
             data-tone={tone}
             data-variant={variant}
           >
             <span
               className="qw-capsule-meter-fill"
-              data-status={fillStatus}
-              data-tone={fillTone}
+              data-tone={tone}
               data-variant={variant}
               style={{
                 transform: isVertical
@@ -934,13 +1152,6 @@ function EdgeCapsule({
                   : `scaleX(${fillScale})`,
               }}
             />
-            {weeklyLeft != null && weeklyTone != null && (
-              <span
-                className="qw-capsule-week-marker"
-                data-tone={weeklyTone}
-                style={{ "--week-pos": `${weeklyLeft}%` } as CSSProperties}
-              />
-            )}
           </div>
         )}
         <span
@@ -993,6 +1204,8 @@ function QuotaRow({
   expanded,
   draggable,
   onRowClick,
+  onRowHoverStart,
+  onRowHoverEnd,
 }: {
   target: QuotaTarget;
   tierView: TierView;
@@ -1001,6 +1214,8 @@ function QuotaRow({
   expanded: boolean;
   draggable: boolean;
   onRowClick: (event: MouseEvent<HTMLDivElement>) => void;
+  onRowHoverStart: (el: HTMLElement) => void;
+  onRowHoverEnd: () => void;
 }) {
   const dragAttr = draggable ? "" : undefined;
   const quota = target.quota;
@@ -1070,11 +1285,14 @@ function QuotaRow({
   return (
     <div
       className={cx("qw-row", missingFocusedTier && "qw-row-dim")}
-      title={rowTooltip(target.name, target.appTag, quota, texts, now)}
       data-expanded={expanded}
       data-missing-tier={missingFocusedTier ? "true" : undefined}
       data-tauri-drag-region={dragAttr}
       onClick={onRowClick}
+      onMouseEnter={(event) => {
+        if (!expanded) onRowHoverStart(event.currentTarget);
+      }}
+      onMouseLeave={onRowHoverEnd}
     >
       <div className="qw-row-head" data-tauri-drag-region={dragAttr}>
         {target.attention && (
@@ -1099,7 +1317,7 @@ function QuotaRow({
         {sourceBadge && (
           <span
             className="qw-tier-badge"
-            title={sourceBadge.title}
+            aria-label={sourceBadge.title}
             data-tauri-drag-region={dragAttr}
           >
             {sourceBadge.text}
@@ -1134,11 +1352,7 @@ function QuotaRow({
           draggable={draggable}
         />
       ) : quota.note ? (
-        <div
-          className="qw-note"
-          title={quota.note}
-          data-tauri-drag-region={dragAttr}
-        >
+        <div className="qw-note" data-tauri-drag-region={dragAttr}>
           {quota.note}
         </div>
       ) : null}
@@ -1282,6 +1496,8 @@ function AgyRow({
   expanded,
   draggable,
   onRowClick,
+  onRowHoverStart,
+  onRowHoverEnd,
 }: {
   name: string;
   allTiers: AgyQuotaTier[];
@@ -1292,6 +1508,8 @@ function AgyRow({
   expanded: boolean;
   draggable: boolean;
   onRowClick: (event: MouseEvent<HTMLDivElement>) => void;
+  onRowHoverStart: (el: HTMLElement) => void;
+  onRowHoverEnd: () => void;
 }) {
   const dragAttr = draggable ? "" : undefined;
   const fiveHourTier = allTiers.find((t) => isAgyFiveHour(t.name));
@@ -1338,29 +1556,17 @@ function AgyRow({
         ? { text: "7d", title: texts.tierWeekly }
         : null;
 
-  const tooltip = [
-    name,
-    ...allTiers.map((tier) => {
-      const tLeft = clampPct(100 - tier.utilization);
-      const tReset = tier.resetsAt
-        ? formatResetIn(tier.resetsAt, now, texts)
-        : null;
-      const text = `${agyTierLabel(tier.name, texts)} ${tLeft}%`;
-      return tReset ? `${text} · ${tReset}` : text;
-    }),
-    staleError ? `⚠ ${staleError}` : null,
-  ]
-    .filter(Boolean)
-    .join("\n");
-
   return (
     <div
       className={cx("qw-row", missingFocusedTier && "qw-row-dim")}
-      title={tooltip}
       data-expanded={expanded}
       data-missing-tier={missingFocusedTier ? "true" : undefined}
       data-tauri-drag-region={dragAttr}
       onClick={onRowClick}
+      onMouseEnter={(event) => {
+        if (!expanded) onRowHoverStart(event.currentTarget);
+      }}
+      onMouseLeave={onRowHoverEnd}
     >
       <div className="qw-row-head" data-tauri-drag-region={dragAttr}>
         {staleError && (
@@ -1380,7 +1586,7 @@ function AgyRow({
         {sourceBadge && (
           <span
             className="qw-tier-badge"
-            title={sourceBadge.title}
+            aria-label={sourceBadge.title}
             data-tauri-drag-region={dragAttr}
           >
             {sourceBadge.text}
@@ -1593,6 +1799,7 @@ export function QuotaWidget() {
   const [agyTiers, setAgyTiers] = useState<AgyQuotaTier[] | null>(null);
   const [agyNotFound, setAgyNotFound] = useState(false);
   const [agyError, setAgyError] = useState<string | null>(null);
+  const [todayUsage, setTodayUsage] = useState<WidgetTodayUsage | null>(null);
   const [now, setNow] = useState(() => Date.now());
   const [isHovered, setIsHovered] = useState(false);
   const [isVisible, setIsVisible] = useState(true);
@@ -1633,12 +1840,76 @@ export function QuotaWidget() {
   const revealFallbackTimerRef = useRef<number | undefined>(undefined);
   const suppressSaveUntilRef = useRef<number>(0);
   const mountedRef = useRef(true);
+  const tipTimerRef = useRef<number | undefined>(undefined);
+  const tipOpenRef = useRef(false);
+  const tipSourceRef = useRef<
+    | { type: "capsule" }
+    | { type: "dot"; key: string }
+    | { type: "row"; key: string }
+    | { type: "today" }
+    | { type: "status" }
+    | null
+  >(null);
+  const lastDayKeyRef = useRef<string>(new Date().toDateString());
+  const lastCapsuleTipJsonRef = useRef<string>("");
 
   widgetModeRef.current = widgetMode;
   menuOpenRef.current = menuOpen;
 
   const isRefreshing = refreshCount > 0;
   const dragAttr = locked ? undefined : "";
+
+  const clearTipTimer = useCallback(() => {
+    if (tipTimerRef.current !== undefined) {
+      window.clearTimeout(tipTimerRef.current);
+      tipTimerRef.current = undefined;
+    }
+  }, []);
+
+  const hideTip = useCallback(() => {
+    clearTipTimer();
+    const wasOpen = tipOpenRef.current;
+    tipOpenRef.current = false;
+    tipSourceRef.current = null;
+    lastCapsuleTipJsonRef.current = "";
+    if (wasOpen) {
+      void quotaWidgetApi.tipHide?.()?.catch(() => {});
+    }
+  }, [clearTipTimer]);
+
+  const scheduleTip = useCallback(
+    (
+      source: NonNullable<typeof tipSourceRef.current>,
+      payload: WidgetTipPayload,
+      anchor?: TipAnchor | null,
+      placement: TipPlacement = "auto",
+    ) => {
+      clearTipTimer();
+      if (menuOpenRef.current) return;
+      tipSourceRef.current = source;
+      if (source.type !== "capsule") {
+        lastCapsuleTipJsonRef.current = "";
+      }
+      const delay = tipOpenRef.current ? 0 : TIP_SHOW_DELAY_MS;
+      const show = () => {
+        tipTimerRef.current = undefined;
+        if (!mountedRef.current || menuOpenRef.current) return;
+        tipOpenRef.current = true;
+        if (source.type === "capsule") {
+          lastCapsuleTipJsonRef.current = JSON.stringify(payload);
+        }
+        void quotaWidgetApi
+          .tipShow?.(payload, anchor ?? null, placement)
+          ?.catch(() => {});
+      };
+      if (delay === 0) {
+        show();
+      } else {
+        tipTimerRef.current = window.setTimeout(show, delay);
+      }
+    },
+    [clearTipTimer],
+  );
 
   const clearPendingExpand = useCallback(() => {
     if (pendingExpandTimerRef.current !== undefined) {
@@ -1652,8 +1923,9 @@ export function QuotaWidget() {
     return () => {
       mountedRef.current = false;
       clearPendingExpand();
+      hideTip();
     };
-  }, [clearPendingExpand]);
+  }, [clearPendingExpand, hideTip]);
 
   const selectTierView = useCallback((next: TierView) => {
     saveTierView(next);
@@ -1686,26 +1958,33 @@ export function QuotaWidget() {
     });
   }, []);
 
-  const handleDockToEdge = useCallback((edge?: DockEdge) => {
-    setMenuOpen(false);
-    suppressSaveUntilRef.current = Date.now() + RESET_SAVE_SUPPRESS_MS;
-    void quotaWidgetApi.dock?.(edge).catch(() => {});
-  }, []);
+  const handleDockToEdge = useCallback(
+    (edge?: DockEdge) => {
+      hideTip();
+      setMenuOpen(false);
+      suppressSaveUntilRef.current = Date.now() + RESET_SAVE_SUPPRESS_MS;
+      void quotaWidgetApi.dock?.(edge).catch(() => {});
+    },
+    [hideTip],
+  );
 
   const handleUndock = useCallback(() => {
+    hideTip();
     setMenuOpen(false);
     suppressSaveUntilRef.current = Date.now() + RESET_SAVE_SUPPRESS_MS;
     void quotaWidgetApi.undock?.().catch(() => {});
-  }, []);
+  }, [hideTip]);
 
   const handleCapsulePeek = useCallback(() => {
+    hideTip();
     suppressSaveUntilRef.current = Date.now() + RESET_SAVE_SUPPRESS_MS;
     void quotaWidgetApi.peek?.().catch(() => {});
-  }, []);
+  }, [hideTip]);
 
   const handleCapsuleContextMenu = useCallback(
     (event: MouseEvent<HTMLDivElement>) => {
       event.preventDefault();
+      hideTip();
       if (!texts) return;
       pendingMenuOnPeekRef.current = true;
       suppressSaveUntilRef.current = Date.now() + RESET_SAVE_SUPPRESS_MS;
@@ -1713,14 +1992,18 @@ export function QuotaWidget() {
         pendingMenuOnPeekRef.current = false;
       });
     },
-    [texts],
+    [hideTip, texts],
   );
 
-  const handleCollapsePeek = useCallback((force = true) => {
-    setMenuOpen(false);
-    suppressSaveUntilRef.current = Date.now() + RESET_SAVE_SUPPRESS_MS;
-    void quotaWidgetApi.collapsePeek?.(force).catch(() => {});
-  }, []);
+  const handleCollapsePeek = useCallback(
+    (force = true) => {
+      hideTip();
+      setMenuOpen(false);
+      suppressSaveUntilRef.current = Date.now() + RESET_SAVE_SUPPRESS_MS;
+      void quotaWidgetApi.collapsePeek?.(force).catch(() => {});
+    },
+    [hideTip],
+  );
 
   const selectOpacity = useCallback((next: WidgetOpacity) => {
     saveOpacity(next);
@@ -1741,6 +2024,18 @@ export function QuotaWidget() {
     });
   }, []);
 
+  const readTodayUsage = useCallback(async () => {
+    if (typeof quotaWidgetApi.todayUsage !== "function") return;
+    try {
+      const next = await quotaWidgetApi.todayUsage();
+      if (mountedRef.current && next) {
+        setTodayUsage(next);
+      }
+    } catch {
+      // 今日用量查询失败不影响额度主展示
+    }
+  }, []);
+
   const readState = useCallback(async () => {
     const next = await quotaWidgetApi.state();
     if (mountedRef.current) {
@@ -1756,7 +2051,7 @@ export function QuotaWidget() {
       try {
         // 刷新只是把缓存焐热：失败也要照常展示已有缓存，不能因此整块空白。
         await quotaWidgetApi.refresh().catch(() => {});
-        await readState();
+        await Promise.all([readState(), readTodayUsage()]);
       } finally {
         refreshInFlightRef.current = null;
         if (mountedRef.current) {
@@ -1766,7 +2061,7 @@ export function QuotaWidget() {
     })();
     refreshInFlightRef.current = promise;
     return promise;
-  }, [readState]);
+  }, [readState, readTodayUsage]);
 
   const fetchAgyQuota = useCallback((force = false) => {
     if (agyInFlightRef.current) return agyInFlightRef.current;
@@ -1805,11 +2100,12 @@ export function QuotaWidget() {
     return promise;
   }, []);
 
-  // 失焦或按下 Esc 时收起 hover 态、右键菜单，若处于贴边预览则自动折回胶囊
+  // 失焦或按下 Esc 时收起 hover 态、自定义 Tip 与右键菜单，若处于贴边预览则自动折回胶囊
   useEffect(() => {
     const onBlur = () => {
       setIsHovered(false);
       setMenuOpen(false);
+      hideTip();
       clearPendingExpand();
       downPosRef.current = null;
       if (widgetModeRef.current === "peeking") {
@@ -1818,6 +2114,7 @@ export function QuotaWidget() {
     };
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key !== "Escape") return;
+      hideTip();
       if (menuOpenRef.current) {
         setMenuOpen(false);
       } else if (widgetModeRef.current === "peeking") {
@@ -1830,11 +2127,12 @@ export function QuotaWidget() {
       window.removeEventListener("blur", onBlur);
       window.removeEventListener("keydown", onKeyDown);
     };
-  }, [clearPendingExpand]);
+  }, [clearPendingExpand, hideTip]);
 
   // 双击打开主窗口：要求间隔与位移同时满足阈值，避免快速连续微调拖动误触发
   const onCardMouseDown = (event: MouseEvent<HTMLDivElement>) => {
     if (event.button !== 0) return;
+    hideTip();
     const targetEl = event.target as HTMLElement | null;
     if (targetEl?.closest(".qw-menu, .qw-legend, button")) return;
     if (menuOpen) {
@@ -1883,10 +2181,11 @@ export function QuotaWidget() {
       clearPendingExpand();
       pendingExpandTimerRef.current = window.setTimeout(() => {
         pendingExpandTimerRef.current = undefined;
+        hideTip();
         toggleRowExpanded(key);
       }, EXPAND_CLICK_DELAY_MS);
     },
-    [clearPendingExpand, toggleRowExpanded],
+    [clearPendingExpand, hideTip, toggleRowExpanded],
   );
 
   // 冷启动预热：先 bootstrap 拿玻璃模式与文案（不显窗），与 state 并行拉取，
@@ -1957,16 +2256,27 @@ export function QuotaWidget() {
     };
   }, []);
 
-  // 订阅后端变更、可见性、拖拽吸附提示与贴边形态切换事件
+  // 订阅后端变更、新用量写入、可见性、拖拽吸附提示与贴边形态切换事件
   useEffect(() => {
+    let todayTimer: number | undefined;
     const unlistenChanged = listen<PanelTexts>(
       WIDGET_CHANGED_EVENT,
       ({ payload }) => {
         if (!mountedRef.current) return;
         if (payload) setTexts(payload);
         void readState().catch(() => {});
+        void readTodayUsage();
       },
     );
+    const unlistenUsage = listen<unknown>(USAGE_LOG_RECORDED_EVENT, () => {
+      if (!mountedRef.current) return;
+      window.clearTimeout(todayTimer);
+      todayTimer = window.setTimeout(() => {
+        if (mountedRef.current) {
+          void readTodayUsage();
+        }
+      }, TODAY_USAGE_DEBOUNCE_MS);
+    });
     const unlistenVisibility = listen<WidgetVisibility>(
       WIDGET_VISIBILITY_EVENT,
       ({ payload }) => {
@@ -1976,11 +2286,13 @@ export function QuotaWidget() {
         if (!payload.visible) {
           setMenuOpen(false);
           setIsHovered(false);
+          hideTip();
           setDockHint({ previewEdge: null, undockReady: false });
           pendingMenuOnPeekRef.current = false;
           clearPendingExpand();
         } else {
           setNow(Date.now());
+          void readTodayUsage();
           if (Date.now() - lastAgyFetchRef.current >= AGY_RESUME_STALE_MS) {
             void fetchAgyQuota();
           }
@@ -1998,6 +2310,7 @@ export function QuotaWidget() {
       WIDGET_MODE_CHANGED_EVENT,
       ({ payload }) => {
         if (!mountedRef.current || !payload) return;
+        hideTip();
         suppressSaveUntilRef.current = Date.now() + RESET_SAVE_SUPPRESS_MS;
         setDockHint({ previewEdge: null, undockReady: false });
         setWidgetMode(payload.mode);
@@ -2023,17 +2336,36 @@ export function QuotaWidget() {
         }
       },
     );
+    const unlistenTipHidden = listen<unknown>(WIDGET_TIP_HIDDEN_EVENT, () => {
+      if (!mountedRef.current) return;
+      clearTipTimer();
+      tipOpenRef.current = false;
+      tipSourceRef.current = null;
+      lastCapsuleTipJsonRef.current = "";
+      setIsHovered(false);
+    });
     return () => {
+      window.clearTimeout(todayTimer);
       void unlistenChanged.then((fn) => fn());
+      void unlistenUsage.then((fn) => fn());
       void unlistenVisibility.then((fn) => fn());
       void unlistenDockHint.then((fn) => fn());
       void unlistenModeChanged.then((fn) => fn());
+      void unlistenTipHidden.then((fn) => fn());
     };
-  }, [clearPendingExpand, fetchAgyQuota, readState]);
+  }, [
+    clearPendingExpand,
+    clearTipTimer,
+    fetchAgyQuota,
+    hideTip,
+    readState,
+    readTodayUsage,
+  ]);
 
-  // 主额度：先秒读本地缓存立刻出画面，再后台刷新写缓存后更新；隐藏期间暂停轮询
+  // 主额度与今日用量：先秒读本地缓存立刻出画面，再后台刷新写缓存后更新；隐藏期间暂停轮询
   useEffect(() => {
     if (!isVisible) return;
+    void readTodayUsage();
     void readState()
       .catch(() => {})
       .finally(() => {
@@ -2048,14 +2380,22 @@ export function QuotaWidget() {
     return () => {
       window.clearInterval(timer);
     };
-  }, [isVisible, readState, refreshAndReadState]);
+  }, [isVisible, readState, readTodayUsage, refreshAndReadState]);
 
-  // 重置倒计时本地跳字，隐藏时暂停
+  // 重置倒计时本地跳字与跨零点刷新今日用量，隐藏时暂停
   useEffect(() => {
     if (!isVisible) return;
-    const timer = window.setInterval(() => setNow(Date.now()), CLOCK_TICK);
+    const timer = window.setInterval(() => {
+      const ts = Date.now();
+      setNow(ts);
+      const dayKey = new Date(ts).toDateString();
+      if (dayKey !== lastDayKeyRef.current) {
+        lastDayKeyRef.current = dayKey;
+        void readTodayUsage();
+      }
+    }, CLOCK_TICK);
     return () => window.clearInterval(timer);
-  }, [isVisible]);
+  }, [isVisible, readTodayUsage]);
 
   // Antigravity 额度：隐藏时暂停轮询
   useEffect(() => {
@@ -2196,18 +2536,105 @@ export function QuotaWidget() {
     ? `${(rootRef.current?.scrollTop ?? 0) + 5}px`
     : undefined;
 
-  if (widgetMode === "docked" && dockState) {
-    const summary = computeCapsuleSummary(
+  const todayTipBlock = useMemo(
+    () => buildTodayTipBlock(todayUsage, texts),
+    [todayUsage, texts],
+  );
+
+  // 卡片内容尺寸（含今日用量条异步到货）变化后立即回报布局，避免等 ResizeObserver 80ms 去抖。
+  useLayoutEffect(() => {
+    if (!revealedRef.current || !hasContent || widgetMode === "docked") return;
+    reportLayout();
+  }, [todayTipBlock, hasContent, widgetMode, reportLayout]);
+
+  const capsuleSummary = useMemo(
+    () =>
+      computeCapsuleSummary(
+        quotaTargets,
+        agyGroups,
+        effectiveView,
+        capsuleTargetKey,
+        texts,
+        now,
+        agyError,
+      ),
+    [
       quotaTargets,
       agyGroups,
       effectiveView,
       capsuleTargetKey,
       texts,
-    );
+      now,
+      agyError,
+    ],
+  );
+
+  const buildCapsuleTipPayload = useCallback((): WidgetTipPayload => {
+    if (capsuleSummary.items.length === 0 && !todayTipBlock) {
+      return {
+        kind: "status",
+        dark,
+        title: texts?.quotaWidget ?? "Usage widget",
+      };
+    }
+    return {
+      kind: "capsule",
+      dark,
+      today: todayTipBlock,
+      overviewRows: capsuleSummary.items.map((item) => ({
+        key: item.key,
+        name: item.name,
+        active: item.key === capsuleSummary.activeItem?.key,
+        pct: item.pct,
+        valueText: item.valueText,
+        resetText: item.resetText,
+        tone: item.tone,
+        variant: item.variant,
+        subline: item.subline,
+      })),
+    };
+  }, [capsuleSummary, dark, texts, todayTipBlock]);
+
+  const buildItemDetailTipPayload = useCallback(
+    (kind: "dot" | "row", item: CapsuleItem): WidgetTipPayload => {
+      return {
+        kind,
+        dark,
+        title: item.name,
+        subtitle: item.subtitle ?? null,
+        primaryText: item.valueText,
+        primaryTone: item.tone,
+        tiers: item.tiers,
+        meta: item.meta,
+        note: item.note,
+        isError: item.isError,
+        today: todayTipBlock,
+      };
+    },
+    [dark, todayTipBlock],
+  );
+
+  // 滚轮切换追踪项或数据刷新时，若自定义胶囊 Tip 已打开且光标仍在悬停则实时原地更新内容
+  useEffect(() => {
+    if (
+      widgetMode === "docked" &&
+      isHovered &&
+      tipOpenRef.current &&
+      tipSourceRef.current?.type === "capsule"
+    ) {
+      const payload = buildCapsuleTipPayload();
+      const serialized = JSON.stringify(payload);
+      if (serialized === lastCapsuleTipJsonRef.current) return;
+      lastCapsuleTipJsonRef.current = serialized;
+      void quotaWidgetApi.tipShow?.(payload, null, "auto")?.catch(() => {});
+    }
+  }, [buildCapsuleTipPayload, isHovered, widgetMode]);
+
+  if (widgetMode === "docked" && dockState) {
     return (
       <EdgeCapsule
         edge={dockState.edge}
-        summary={summary}
+        summary={capsuleSummary}
         opacity={opacity}
         isHovered={isHovered}
         isRefreshing={isRefreshing}
@@ -2216,6 +2643,23 @@ export function QuotaWidget() {
         texts={texts}
         onMouseEnter={() => setIsHovered(true)}
         onMouseLeave={() => setIsHovered(false)}
+        onCapsuleHoverStart={() => {
+          scheduleTip(
+            { type: "capsule" },
+            buildCapsuleTipPayload(),
+            null,
+            "auto",
+          );
+        }}
+        onDotHoverStart={(dot, el) => {
+          scheduleTip(
+            { type: "dot", key: dot.key },
+            buildItemDetailTipPayload("dot", dot),
+            anchorFromElement(el),
+            "auto",
+          );
+        }}
+        onHoverEnd={hideTip}
         onSelectTarget={selectCapsuleTarget}
         onPeek={handleCapsulePeek}
         onContextMenu={handleCapsuleContextMenu}
@@ -2228,6 +2672,9 @@ export function QuotaWidget() {
     ? (texts?.undockWidget ?? "Expand widget")
     : (texts?.dockToEdge ?? "Snap to edge");
   const collapseToEdgeLabel = texts?.collapseToEdge ?? "Collapse to edge";
+  const itemByKey = new Map(
+    capsuleSummary.items.map((item) => [item.key, item]),
+  );
 
   return (
     <div
@@ -2242,10 +2689,14 @@ export function QuotaWidget() {
       data-dock-preview={dockHint.previewEdge ?? undefined}
       data-menu-pad={menuOpen && totalRowCount <= 2 ? "true" : undefined}
       onMouseEnter={() => setIsHovered(true)}
-      onMouseLeave={() => setIsHovered(false)}
+      onMouseLeave={() => {
+        setIsHovered(false);
+        hideTip();
+      }}
       onMouseDown={onCardMouseDown}
       onContextMenu={(event) => {
         event.preventDefault();
+        hideTip();
         clearPendingExpand();
         if (texts) setMenuOpen((prev) => !prev);
       }}
@@ -2257,9 +2708,18 @@ export function QuotaWidget() {
           {!showFooter && isRefreshing && (
             <span
               className="qw-status-dot qw-status-dot-busy qw-status-corner"
-              title={statusTooltip}
               aria-label={statusTooltip}
               data-refreshing="true"
+              onMouseEnter={(event) => {
+                if (!statusTooltip) return;
+                scheduleTip(
+                  { type: "status" },
+                  { kind: "status", dark, title: statusTooltip },
+                  anchorFromElement(event.currentTarget),
+                  "auto",
+                );
+              }}
+              onMouseLeave={hideTip}
             />
           )}
           {isEmpty ? (
@@ -2268,42 +2728,129 @@ export function QuotaWidget() {
             </div>
           ) : (
             <>
-              {quotaTargets.map((target) => (
-                <QuotaRow
-                  key={target.key}
-                  target={target}
-                  tierView={effectiveView}
-                  texts={texts}
-                  now={now}
-                  expanded={expandedKeys.has(target.key)}
-                  draggable={!locked}
-                  onRowClick={(event) => handleRowClick(target.key, event)}
-                />
-              ))}
-              {agyGroups.map((group) => (
-                <AgyRow
-                  key={group.key}
-                  name={group.name}
-                  allTiers={group.tiers}
-                  tierView={effectiveView}
-                  staleError={agyError}
-                  texts={texts}
-                  now={now}
-                  expanded={expandedKeys.has(group.key)}
-                  draggable={!locked}
-                  onRowClick={(event) => handleRowClick(group.key, event)}
-                />
-              ))}
+              {quotaTargets.map((target) => {
+                const detailItem = itemByKey.get(target.key);
+                return (
+                  <QuotaRow
+                    key={target.key}
+                    target={target}
+                    tierView={effectiveView}
+                    texts={texts}
+                    now={now}
+                    expanded={expandedKeys.has(target.key)}
+                    draggable={!locked}
+                    onRowClick={(event) => handleRowClick(target.key, event)}
+                    onRowHoverStart={(el) => {
+                      if (!detailItem) return;
+                      scheduleTip(
+                        { type: "row", key: target.key },
+                        buildItemDetailTipPayload("row", detailItem),
+                        anchorFromElement(el),
+                        "auto",
+                      );
+                    }}
+                    onRowHoverEnd={hideTip}
+                  />
+                );
+              })}
+              {agyGroups.map((group) => {
+                const detailItem = itemByKey.get(group.key);
+                return (
+                  <AgyRow
+                    key={group.key}
+                    name={group.name}
+                    allTiers={group.tiers}
+                    tierView={effectiveView}
+                    staleError={agyError}
+                    texts={texts}
+                    now={now}
+                    expanded={expandedKeys.has(group.key)}
+                    draggable={!locked}
+                    onRowClick={(event) => handleRowClick(group.key, event)}
+                    onRowHoverStart={(el) => {
+                      if (!detailItem) return;
+                      scheduleTip(
+                        { type: "row", key: group.key },
+                        buildItemDetailTipPayload("row", detailItem),
+                        anchorFromElement(el),
+                        "auto",
+                      );
+                    }}
+                    onRowHoverEnd={hideTip}
+                  />
+                );
+              })}
               {showStandaloneAgyError && agyError && (
                 <div
                   className="qw-note"
-                  title={agyError}
                   data-tauri-drag-region={dragAttr}
+                  onMouseEnter={(event) => {
+                    scheduleTip(
+                      { type: "status" },
+                      {
+                        kind: "status",
+                        dark,
+                        title: `Antigravity · ${agyError}`,
+                      },
+                      anchorFromElement(event.currentTarget),
+                      "auto",
+                    );
+                  }}
+                  onMouseLeave={hideTip}
                 >
                   Antigravity · {agyError}
                 </div>
               )}
             </>
+          )}
+          {todayTipBlock && (
+            <div
+              className="qw-today-bar"
+              data-tauri-drag-region={dragAttr}
+              onMouseEnter={(event) => {
+                scheduleTip(
+                  { type: "today" },
+                  { kind: "today", dark, today: todayTipBlock },
+                  anchorFromElement(event.currentTarget),
+                  "auto",
+                );
+              }}
+              onMouseLeave={hideTip}
+            >
+              <span
+                className="qw-today-label"
+                data-tauri-drag-region={dragAttr}
+              >
+                {todayTipBlock.label}
+              </span>
+              <span
+                className="qw-today-metrics"
+                data-tauri-drag-region={dragAttr}
+              >
+                <span
+                  className="qw-today-tokens"
+                  data-tauri-drag-region={dragAttr}
+                >
+                  {todayTipBlock.tokensText}
+                </span>
+                {todayTipBlock.requestsText && (
+                  <span
+                    className="qw-today-meta"
+                    data-tauri-drag-region={dragAttr}
+                  >
+                    · {todayTipBlock.requestsText}
+                  </span>
+                )}
+                {todayTipBlock.costText && (
+                  <span
+                    className="qw-today-meta"
+                    data-tauri-drag-region={dragAttr}
+                  >
+                    · {todayTipBlock.costText}
+                  </span>
+                )}
+              </span>
+            </div>
           )}
           {showFooter && (
             <div className="qw-legend" data-mode={effectiveView}>
@@ -2313,9 +2860,18 @@ export function QuotaWidget() {
                     "qw-status-dot",
                     isRefreshing && "qw-status-dot-busy",
                   )}
-                  title={statusTooltip}
                   aria-label={statusTooltip}
                   data-refreshing={isRefreshing}
+                  onMouseEnter={(event) => {
+                    if (!statusTooltip) return;
+                    scheduleTip(
+                      { type: "status" },
+                      { kind: "status", dark, title: statusTooltip },
+                      anchorFromElement(event.currentTarget),
+                      "auto",
+                    );
+                  }}
+                  onMouseLeave={hideTip}
                 />
                 {locked && (
                   <button

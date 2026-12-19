@@ -117,6 +117,9 @@ pub struct PanelTexts {
     pub updated_just_now: &'static str,
     /// 最近更新时间模板：`{when}` 为拼出的时长
     pub updated_ago: &'static str,
+    /// 当天总用量摘要标签与请求次数模板（`{count}`）
+    pub today_usage: &'static str,
+    pub today_requests: &'static str,
     /// 某一档还有多久重置：`{when}` 是下面几个单位拼出的时长
     pub resets_in: &'static str,
     /// 时长单位：`{n}` 是数字；最多取两级（天+小时、小时+分），中间用 `duration_sep` 隔开
@@ -167,6 +170,8 @@ impl PanelTexts {
                 refreshing: "Refreshing…",
                 updated_just_now: "Just updated",
                 updated_ago: "Updated {when} ago",
+                today_usage: "Today",
+                today_requests: "{count} req",
                 resets_in: "Resets in {when}",
                 duration_days: "{n}d",
                 duration_hours: "{n}h",
@@ -209,6 +214,8 @@ impl PanelTexts {
                 refreshing: "Yenileniyor…",
                 updated_just_now: "Az önce güncellendi",
                 updated_ago: "{when} önce güncellendi",
+                today_usage: "Bugün",
+                today_requests: "{count} istek",
                 resets_in: "{when} içinde sıfırlanır",
                 duration_days: "{n} g",
                 duration_hours: "{n} sa",
@@ -251,6 +258,8 @@ impl PanelTexts {
                 refreshing: "Aktualisiere…",
                 updated_just_now: "Gerade aktualisiert",
                 updated_ago: "Vor {when} aktualisiert",
+                today_usage: "Heute",
+                today_requests: "{count} Anfr.",
                 resets_in: "Zurückgesetzt in {when}",
                 duration_days: "{n} T.",
                 duration_hours: "{n} Std.",
@@ -293,6 +302,8 @@ impl PanelTexts {
                 refreshing: "Обновление…",
                 updated_just_now: "Только что обновлено",
                 updated_ago: "Обновлено {when} назад",
+                today_usage: "Сегодня",
+                today_requests: "{count} запр.",
                 resets_in: "Сброс через {when}",
                 duration_days: "{n} д",
                 duration_hours: "{n} ч",
@@ -335,6 +346,8 @@ impl PanelTexts {
                 refreshing: "새로고침 중…",
                 updated_just_now: "방금 업데이트",
                 updated_ago: "{when} 전 업데이트",
+                today_usage: "오늘",
+                today_requests: "{count}회",
                 resets_in: "{when} 후 초기화",
                 duration_days: "{n}일",
                 duration_hours: "{n}시간",
@@ -377,6 +390,8 @@ impl PanelTexts {
                 refreshing: "更新中…",
                 updated_just_now: "たった今更新",
                 updated_ago: "{when}前に更新",
+                today_usage: "今日",
+                today_requests: "{count}回",
                 resets_in: "{when}後にリセット",
                 duration_days: "{n}日",
                 duration_hours: "{n}時間",
@@ -419,6 +434,8 @@ impl PanelTexts {
                 refreshing: "重新整理中…",
                 updated_just_now: "剛剛更新",
                 updated_ago: "{when}前更新",
+                today_usage: "今日",
+                today_requests: "{count} 次",
                 resets_in: "{when}後重置",
                 duration_days: "{n}天",
                 duration_hours: "{n}小時",
@@ -461,6 +478,8 @@ impl PanelTexts {
                 refreshing: "刷新中…",
                 updated_just_now: "刚刚更新",
                 updated_ago: "{when}前更新",
+                today_usage: "今日",
+                today_requests: "{count} 次",
                 resets_in: "{when}后重置",
                 duration_days: "{n}天",
                 duration_hours: "{n}小时",
@@ -1641,6 +1660,8 @@ mod tests {
             "refreshing",
             "updatedJustNow",
             "updatedAgo",
+            "todayUsage",
+            "todayRequests",
         ];
         for lang in ["en", "tr", "de", "ru", "ko", "ja", "zh-TW", "zh"] {
             let json = serde_json::to_value(PanelTexts::from_language(lang)).unwrap();
@@ -1653,6 +1674,10 @@ mod tests {
             assert!(
                 json["updatedAgo"].as_str().unwrap().contains("{when}"),
                 "updatedAgo for {lang} must include {{when}} placeholder"
+            );
+            assert!(
+                json["todayRequests"].as_str().unwrap().contains("{count}"),
+                "todayRequests for {lang} must include {{count}} placeholder"
             );
         }
     }

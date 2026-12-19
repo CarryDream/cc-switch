@@ -8,9 +8,11 @@ import {
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { QuotaWidget } from "@/quota-widget/QuotaWidget";
 import {
+  USAGE_LOG_RECORDED_EVENT,
   WIDGET_CHANGED_EVENT,
   WIDGET_DOCK_HINT_EVENT,
   WIDGET_MODE_CHANGED_EVENT,
+  WIDGET_TIP_HIDDEN_EVENT,
   WIDGET_VISIBILITY_EVENT,
   quotaWidgetApi,
   type PanelTexts,
@@ -57,6 +59,11 @@ vi.mock("@/quota-widget/api", async (importOriginal) => ({
     hide: vi.fn(),
     showMain: vi.fn(),
     agyQuota: vi.fn(),
+    todayUsage: vi.fn(),
+    tipShow: vi.fn(),
+    tipHide: vi.fn(),
+    tipBootstrap: vi.fn(),
+    tipLayout: vi.fn(),
   },
 }));
 vi.mock("@/quota-widget/useWidgetTheme", () => ({
@@ -100,6 +107,8 @@ const texts: PanelTexts = {
   refreshing: "刷新中…",
   updatedJustNow: "刚刚更新",
   updatedAgo: "{when}前更新",
+  todayUsage: "今日",
+  todayRequests: "{count} 次",
   resetsIn: "{when}后重置",
   durationDays: "{n}天",
   durationHours: "{n}小时",
@@ -192,6 +201,11 @@ beforeEach(() => {
     tiers: [],
     credentialStatus: "not_found",
   });
+  vi.mocked(quotaWidgetApi.todayUsage).mockResolvedValue(null as never);
+  vi.mocked(quotaWidgetApi.tipShow).mockResolvedValue(undefined);
+  vi.mocked(quotaWidgetApi.tipHide).mockResolvedValue(undefined);
+  vi.mocked(quotaWidgetApi.tipBootstrap).mockResolvedValue(null);
+  vi.mocked(quotaWidgetApi.tipLayout).mockResolvedValue(undefined);
 });
 
 describe("QuotaWidget", () => {
@@ -535,7 +549,8 @@ describe("QuotaWidget", () => {
     expect(await screen.findByText("智谱")).toBeVisible();
     const dot = container.querySelector(".qw-status-dot")!;
     expect(dot).toHaveClass("qw-status-dot-busy");
-    expect(dot).toHaveAttribute("title", "刷新中…");
+    expect(dot).toHaveAttribute("aria-label", "刷新中…");
+    expect(dot).not.toHaveAttribute("title");
   });
 
   it("deduplicates concurrent in-flight refresh and AGY calls", async () => {
@@ -578,7 +593,8 @@ describe("QuotaWidget", () => {
     });
     const dot = container.querySelector(".qw-status-dot")!;
     await waitFor(() => expect(dot).not.toHaveClass("qw-status-dot-busy"));
-    expect(dot).toHaveAttribute("title", "刚刚更新");
+    expect(dot).toHaveAttribute("aria-label", "刚刚更新");
+    expect(dot).not.toHaveAttribute("title");
   });
 
   it("returns to idle after leaving even if the window retains focus", async () => {
@@ -1102,7 +1118,7 @@ describe("QuotaWidget", () => {
 
     const { container } = render(<QuotaWidget />);
     await waitFor(() => {
-      expect(quotaWidgetApi.ready).toHaveBeenCalledWith(null, 296, 84, {
+      expect(quotaWidgetApi.ready).toHaveBeenCalledWith(null, 268, 84, {
         alwaysOnTop: false,
         locked: false,
         dock: { edge: "right", x: 1882, y: 220 },
@@ -1298,12 +1314,13 @@ describe("QuotaWidget", () => {
     expect(capsule).toHaveAttribute("data-variant", "default");
     expect(screen.getByText("72%")).toBeVisible();
 
-    // 竖向双轨进度条：实心条按 5h (90%) scaleY 填充，并带 72% 周游标
+    // 竖向单轨瓶颈进度条：与显示的 72% 严格一致，且移除旧版粗彩条、握把和双轨游标
+    expect(container.querySelector(".qw-capsule-accent")).toBeNull();
+    expect(container.querySelector(".qw-capsule-grip")).toBeNull();
+    expect(container.querySelector(".qw-capsule-week-marker")).toBeNull();
     const fill = container.querySelector(".qw-capsule-meter-fill")!;
-    expect(fill).toHaveStyle({ transform: "scaleY(0.9)" });
-    const weekMarker = container.querySelector(".qw-capsule-week-marker")!;
-    expect(weekMarker).not.toBeNull();
-    expect(weekMarker).toHaveStyle({ "--week-pos": "72%" });
+    expect(fill).toHaveAttribute("data-tone", "mid");
+    expect(fill).toHaveStyle({ transform: "scaleY(0.72)" });
 
     // 圆点严格按卡片顺序排列：[0]=智谱, [1]=Codex Pro（选中态）
     const dots = container.querySelectorAll<HTMLButtonElement>(
@@ -1379,5 +1396,211 @@ describe("QuotaWidget", () => {
     expect(fiveHourCapsule).toHaveAttribute("data-tone", "high");
     expect(screen.getByText("90%")).toBeVisible();
     expect(container.querySelector(".qw-capsule-week-marker")).toBeNull();
+  });
+
+  it("renders today's total token usage in the card footer and refreshes on usage-log-recorded", async () => {
+    vi.mocked(quotaWidgetApi.todayUsage).mockResolvedValue({
+      realTotalTokens: 12_840_000,
+      totalRequests: 148,
+      totalCost: "3.42",
+      totalInputTokens: 1_200_000,
+      totalOutputTokens: 340_000,
+      totalCacheReadTokens: 11_000_000,
+      totalCacheCreationTokens: 300_000,
+    });
+
+    const { container } = render(<QuotaWidget />);
+    expect(await screen.findByText("12.8M")).toBeVisible();
+    expect(container.querySelector(".qw-today-bar")).toHaveTextContent(
+      "148 次",
+    );
+    expect(container.querySelector(".qw-today-bar")).toHaveTextContent("$3.42");
+
+    vi.mocked(quotaWidgetApi.todayUsage).mockResolvedValue({
+      realTotalTokens: 13_100_000,
+      totalRequests: 150,
+      totalCost: "3.58",
+      totalInputTokens: 1_250_000,
+      totalOutputTokens: 350_000,
+      totalCacheReadTokens: 11_200_000,
+      totalCacheCreationTokens: 300_000,
+    });
+
+    const usageCb = eventHandlers.get(USAGE_LOG_RECORDED_EVENT);
+    expect(usageCb).toBeDefined();
+    act(() => {
+      usageCb!({ payload: {} });
+    });
+    await waitFor(
+      () => {
+        expect(screen.getByText("13.1M")).toBeVisible();
+        expect(container.querySelector(".qw-today-bar")).toHaveTextContent(
+          "150 次",
+        );
+        expect(container.querySelector(".qw-today-bar")).toHaveTextContent(
+          "$3.58",
+        );
+      },
+      { timeout: 1500 },
+    );
+  });
+
+  it("shows custom hover tip payloads instead of native title on capsule, dots, and rows", async () => {
+    const multi = fixture();
+    multi.apps.push({
+      ...multi.apps[0],
+      app: "codex",
+      name: "Codex",
+      current: "Codex Pro",
+      quota: {
+        note: null,
+        resetCredits: null,
+        lines: [
+          {
+            tier: "five_hour",
+            text: "5小时剩余90%",
+            left: 90,
+            warn: false,
+            emphasis: null,
+            resetsAt: fiveReset(),
+          },
+          {
+            tier: "weekly",
+            text: "每周剩余22%",
+            left: 22,
+            warn: false,
+            emphasis: null,
+            resetsAt: weekReset(),
+          },
+        ],
+      },
+    });
+    vi.mocked(quotaWidgetApi.state).mockResolvedValue(multi);
+    vi.mocked(quotaWidgetApi.todayUsage).mockResolvedValue({
+      realTotalTokens: 12_840_000,
+      totalRequests: 148,
+      totalCost: "3.42",
+      totalInputTokens: 1_200_000,
+      totalOutputTokens: 340_000,
+      totalCacheReadTokens: 11_000_000,
+      totalCacheCreationTokens: 300_000,
+    });
+
+    const { container } = render(<QuotaWidget />);
+    await screen.findByText("Codex Pro");
+
+    // 卡片行不带原生 title；悬停延迟后推送自定义 row Tip
+    const rows = container.querySelectorAll(".qw-row");
+    expect(rows[0]).not.toHaveAttribute("title");
+    fireEvent.mouseEnter(rows[0]);
+    await waitFor(
+      () => {
+        expect(quotaWidgetApi.tipShow).toHaveBeenCalledWith(
+          expect.objectContaining({
+            kind: "row",
+            title: "智谱",
+            today: expect.objectContaining({ tokensText: "12.8M" }),
+          }),
+          null,
+          "auto",
+        );
+      },
+      { timeout: 1000 },
+    );
+    fireEvent.mouseLeave(rows[0]);
+    expect(quotaWidgetApi.tipHide).toHaveBeenCalled();
+
+    // 吸附为顶部胶囊：无原生 title，悬停胶囊与圆点分别触发 capsule / dot Tip
+    const modeCb = eventHandlers.get(WIDGET_MODE_CHANGED_EVENT)!;
+    act(() => {
+      modeCb({
+        payload: {
+          mode: "docked",
+          dock: { edge: "top", x: 894, y: 0 },
+          position: null,
+        },
+      });
+    });
+    const capsule = container.querySelector(".qw-capsule")!;
+    expect(capsule).not.toHaveAttribute("title");
+    const dots = container.querySelectorAll<HTMLButtonElement>(
+      ".qw-capsule-dot-btn",
+    );
+    expect(dots[0]).not.toHaveAttribute("title");
+
+    vi.mocked(quotaWidgetApi.tipShow).mockClear();
+    fireEvent.mouseEnter(capsule);
+    await waitFor(
+      () => {
+        expect(quotaWidgetApi.tipShow).toHaveBeenCalledWith(
+          expect.objectContaining({
+            kind: "capsule",
+            today: expect.objectContaining({
+              tokensText: "12.8M",
+              requestsText: "148 次",
+              costText: "$3.42",
+            }),
+            overviewRows: expect.arrayContaining([
+              expect.objectContaining({
+                name: "智谱",
+                subline: "5h 100% · 7d 0%",
+              }),
+              expect.objectContaining({
+                name: "Codex Pro",
+                active: true,
+                subline: "5h 90% · 7d 22%",
+              }),
+            ]),
+          }),
+          null,
+          "auto",
+        );
+      },
+      { timeout: 1000 },
+    );
+
+    vi.mocked(quotaWidgetApi.tipShow).mockClear();
+    fireEvent.mouseEnter(dots[0]);
+    await waitFor(() => {
+      expect(quotaWidgetApi.tipShow).toHaveBeenCalledWith(
+        expect.objectContaining({
+          kind: "dot",
+          title: "智谱",
+        }),
+        null,
+        "auto",
+      );
+    });
+
+    fireEvent.mouseDown(capsule, { button: 0, clientX: 20, clientY: 10 });
+    expect(quotaWidgetApi.tipHide).toHaveBeenCalled();
+
+    // 回归守卫：从圆点直接移出胶囊外（relatedTarget 为空）不得再误发胶囊总览 tipShow
+    vi.mocked(quotaWidgetApi.tipShow).mockClear();
+    vi.mocked(quotaWidgetApi.tipHide).mockClear();
+    fireEvent.mouseEnter(dots[0]);
+    await waitFor(
+      () => {
+        expect(quotaWidgetApi.tipShow).toHaveBeenCalledWith(
+          expect.objectContaining({ kind: "dot" }),
+          null,
+          "auto",
+        );
+      },
+      { timeout: 1000 },
+    );
+    vi.mocked(quotaWidgetApi.tipShow).mockClear();
+    fireEvent.mouseLeave(dots[0], { relatedTarget: null });
+    expect(quotaWidgetApi.tipHide).toHaveBeenCalled();
+    expect(quotaWidgetApi.tipShow).not.toHaveBeenCalled();
+
+    // 回归守卫：收到后端兜底隐藏事件 quota-widget-tip-hidden 后重置悬停态，不留幽灵弹窗
+    fireEvent.mouseEnter(capsule);
+    expect(capsule).toHaveAttribute("data-active", "true");
+    const tipHiddenCb = eventHandlers.get(WIDGET_TIP_HIDDEN_EVENT)!;
+    act(() => {
+      tipHiddenCb({ payload: undefined });
+    });
+    expect(capsule).toHaveAttribute("data-active", "false");
   });
 });
